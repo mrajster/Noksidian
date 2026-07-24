@@ -76,6 +76,9 @@ public class TestEmoji {
         before = passed;
         testGeometry();
         System.out.println("Geometry: " + (passed - before) + " checks OK");
+        before = passed;
+        testAvailable();
+        System.out.println("Available: " + (passed - before) + " checks OK");
         System.out.println("ALL PASS " + passed);
     }
 
@@ -335,5 +338,23 @@ public class TestEmoji {
         check(Emoji.pageOf(per) == 1 && Emoji.slotOf(per) == 0, "glyph per at 1,0");
         check(Emoji.pageOf(per - 1) == 0 && Emoji.slotOf(per - 1) == per - 1,
               "glyph per-1 at 0,per-1");
+    }
+
+    // ==================================================================
+    // available(): pack-present flag the UI layer branches on
+    // ==================================================================
+
+    /**
+     * available() reports whether the glyph index actually loaded, which the UI
+     * layer (nok.ui.EmojiText) reads to choose between the real emoji renderer
+     * and a plain Ui.plain/Ui.clip fallback that is pixel-identical to the
+     * pre-pack release. test.sh runs with res/ on the classpath so the committed
+     * index.bin resolves; every match() in the suites above already forced the
+     * one-shot lazy load, so with the pack present this must read true. (It only
+     * goes false when the resource is missing or corrupt - the no-emoji mode the
+     * geometry accessors also fall into - which no desktop run can exercise.)
+     */
+    static void testAvailable() {
+        check(Emoji.available(), "pack available with res on classpath");
     }
 }

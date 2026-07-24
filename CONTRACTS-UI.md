@@ -36,6 +36,41 @@ public final class Ui {
 }
 ```
 
+## nok.ui.EmojiText  (shared emoji page cache + single-line emoji renderer)
+
+```java
+public final class EmojiText {
+    public static Image page(int n);                             // decoded strip page n, or null
+    public static int width(String s, Font f);                  // px width, emoji = 18 each
+    public static void drawClipped(Graphics g, String s, Font f, int x, int y, int maxW);
+}
+```
+
+Static-only. The one place emoji strip pages live and the one API for painting a SINGLE line of
+emoji-aware text (a file-list row, any label). Imports `javax.microedition.lcdui.*`; the only
+compile gate is `build.sh` (not `test.sh`, which is nok.core-only).
+
+- **`page(n)`** — the 8-page LRU (cap `PAGE_CAP`, `Hashtable` Integer→Image + `Vector` order)
+  hoisted VERBATIM out of the Viewer. `Image.createImage("/emoji/pN.png")` caught for IOException
+  (blank box) and OutOfMemoryError (clear the whole cache, retry once, else blank). Least-recently-
+  USED evicted, touched on each hit. **Cache ownership moved:** the budget is now **app-wide** —
+  the Viewer (`drawEmoji`/`scaledEmoji`) and file-list rows share these 8 pages, ~256KB decoded
+  total, not one budget each. Note-/screen-INDEPENDENT so nothing clears it. Paint-thread only
+  (Viewer + themed lists all paint on the LCDUI thread), so no synchronization.
+- **`width(s, f)`** — px width of `s` on one line: each drawn emoji = 18 (`Emoji.match` glyph,
+  16px art + 1px inset a side), INVISIBLE units = 0, every other run measured with `f`
+  (`substringWidth`, no substring cut). Allocation-free (`match`/`maybe` allocate nothing). No-pack
+  mode: exactly `f.stringWidth(Ui.plain(s))`.
+- **`drawClipped(g, s, f, x, y, maxW)`** — paints one line at `(x, y)` with the CALLER's
+  already-set font+color, `TOP|LEFT`. Text runs via `drawSubstring`, glyphs via
+  `drawRegion(page, slot*16, 0, 16, 16, 0, penX+1, gy, TOP|LEFT)` where `gy = y + (f.getHeight()-16)/2`
+  clamped `>= y-3` (a 16px glyph stays inside a small-font fh+6 row). INVISIBLE units draw nothing;
+  a null page leaves an 18px blank (never a crash). When the next drawn piece plus a trailing `..`
+  would overrun `maxW`, it stops and draws `..` — the same marker and edges as `Ui.clip` (including
+  marker-does-not-fit → draw nothing). Re-walks the string each repaint, allocation-free, exactly as
+  `Ui.clip` re-measures. No-pack mode: exactly `g.drawString(Ui.clip(s, f, maxW), x, y, TOP|LEFT)`,
+  so a pack-less build is pixel-identical to the pre-pack lists.
+
 ## nok.ui.UiScreen  (abstract base — title bar + body + soft-key bar)
 
 ```java
@@ -298,11 +333,11 @@ counter descending, so untouched characters keep the built-in order.
   `flRight`), bumps `flH` to at least `16*factor`, and registers a link hit box when inside a
   link span. `DrawItem.h` stays `16*factor` (not the line max) — the E71 body font is 15-19px so
   the optical mismatch is nil and the line still grows via `flH`.
-- **Page cache:** `pageCache` (`Hashtable` Integer→Image) + `pageOrder` (`Vector` LRU) bounded to
-  **8 pages** (~256KB decoded). Note-INDEPENDENT — a page is a slice of the bundled pack, not of
-  any note — so `setNote` does NOT clear it. `Image.createImage("/emoji/pN.png")` is caught for
-  IOException (permanent blank) and OutOfMemoryError (clear the whole cache, retry once, else
-  blank for this paint pass). Paint-thread only; least-recently-USED evicted, touched on each draw.
+- **Page cache:** owned by `nok.ui.EmojiText` (see its section), not the Viewer — `drawEmoji`
+  and `scaledEmoji` call `EmojiText.page(pageNo)`. The 8-page LRU (~256KB decoded) is now
+  **app-wide**: the Viewer's word flow and every emoji file-list row draw from the one budget.
+  Note-INDEPENDENT — a page is a slice of the bundled pack, not of any note — so `setNote` does
+  NOT clear it. Paint-thread only; least-recently-USED evicted, touched on each draw.
 - **Packaging:** `build.sh` copies `res/emoji` (124 strip PNGs `p0..p123` + `index.bin`) to the
   jar root as `/emoji/*` after the icon. Adds ~630KB; the shipped jar is ~647KB (hard cap 1MB).
 

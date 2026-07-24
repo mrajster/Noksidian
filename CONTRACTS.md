@@ -329,6 +329,7 @@ public final class Emoji {
     public static final int INVISIBLE = 0xFFFF;      // "consume, draw nothing"
     public static boolean maybe(String s, int i);    // cheap gate; no load, no alloc
     public static int match(String s, int i);        // packed result; see below
+    public static boolean available();               // true iff pack loaded (false in no-emoji mode)
     public static int glyphPx();                     // 16 (0 in no-emoji mode)
     public static int perPage();                     // 32
     public static int pageCount();                   // number of strip PNGs
@@ -343,6 +344,10 @@ the first match/geometry call, synchronized. A missing resource, bad
 magic/version, truncated file or OOM leaves the class in a permanent **no-emoji
 mode**: match() returns 0 for everything, geometry accessors return 0. Never
 throws — the Viewer runs it per character while painting. `maybe()` never loads.
+**available()** forces that one-shot load then reports `ready` (true once the
+index parsed, false in no-emoji mode); it is the single flag the UI layer
+(`nok.ui.EmojiText`) branches on to fall back to plain `Ui.plain`/`Ui.clip`
+text so a pack-less build renders rows exactly as the pre-pack release did.
 
 **maybe(s,i)** — true iff `s.charAt(i) >= 0x2000`, OR `charAt(i)` is U+00A9
 (copyright) or U+00AE (registered) — the only two sub-0x2000 non-keycap keys in
