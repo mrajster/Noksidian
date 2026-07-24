@@ -200,8 +200,8 @@ public final class VaultPicker extends UiScreen
             }
             g.setFont(f);
             g.setColor(fg);
-            g.drawString(Ui.clip(lab, f, listW - (textX - cx) - 2), textX,
-                    ry + 2, Graphics.TOP | Graphics.LEFT);
+            EmojiText.drawClipped(g, lab, f, textX, ry + 2,
+                    listW - (textX - cx) - 2);
         }
         if (overflow) {
             Ui.drawScrollbar(g, cx + cw - 4, cy, ch, total, ch, scroll);

@@ -324,9 +324,14 @@ counter descending, so untouched characters keep the built-in order.
   selectors, unknown astral pairs, unsupported symbols vanish instead of drawing tofu); a `0`
   leaves the char in the text run exactly as before. In no-emoji mode (`index.bin` missing or
   corrupt) `match` returns 0 for everything, so text flows byte-for-byte as the prior release.
-- **Still strip (unchanged):** table cells (`cellRuns` → `Ui.plain`), the Library and any other
-  `Ui.plain`/`Ui.clip` caller, and fenced CODE blocks (raw text) — none reach `flowText`, so all
-  keep dropping emoji as they did before this feature.
+- **File-list ROWS render glyphs:** the Library, `UiList`, and `VaultPicker` row painters draw
+  their labels through `EmojiText.drawClipped`, so emoji in file/folder names now show as inline
+  color glyphs (degrading to `Ui.clip` plain stripping, pixel-identical to before, when the pack
+  is absent).
+- **Still strip (unchanged):** table cells (`cellRuns` → `Ui.plain`), fenced CODE blocks (raw
+  text), the Library status/breadcrumb line and find bar, soft-key labels, dialog titles, the
+  Viewer title, the Editor, and every other `Ui.plain`/`Ui.clip` caller — none reach `flowText`
+  or `drawClipped`, so all keep dropping emoji as they did before this feature.
 - **`flowEmoji` wrap semantics:** the box is `16*factor` tall and `16*factor + 2` wide (1 device
   px breathing room each side, glyph at `x+1`); it wraps to a new line exactly like a word that
   does not fit (leading space width if a space preceded it, `flowNewline` when it would overrun
