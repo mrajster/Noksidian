@@ -432,15 +432,17 @@ Line endings are not a problem — the parser handles both `\n` and `\r\n`.
 
 Two different symptoms, two different causes:
 
-- **Every emoji in every note is blank or missing**, not just a rare one: the
-  installed JAR was built without the emoji glyph pack. `res/emoji/` (124
-  strip PNGs + `index.bin`) must be present in the repo checkout before
-  `./build.sh` runs — the build copies it into the jar unconditionally, but a
-  jar built without that folder falls back to `nok.core.Emoji`'s permanent
-  no-emoji mode: notes still open fine, emoji are just stripped silently, the
-  same as before this feature existed. Fix: confirm `res/emoji/index.bin`
-  exists, then rebuild. The jar size itself tells you which one you have — a
-  jar with the pack is roughly 647 KB; one without it is roughly 219 KB.
+- **Every emoji in every note (and every file/folder name in a list) is
+  blank or missing**, not just a rare one: the installed JAR was built
+  without the emoji glyph pack. `res/emoji/` (124 strip PNGs + `index.bin`)
+  must be present in the repo checkout before `./build.sh` runs — the build
+  copies it into the jar unconditionally, but a jar built without that
+  folder falls back to `nok.core.Emoji`'s permanent no-emoji mode: notes and
+  list rows still show their text fine, emoji are just stripped silently
+  everywhere, the same as before this feature existed. Fix: confirm
+  `res/emoji/index.bin` exists, then rebuild. The jar size itself tells you
+  which one you have — a jar with the pack is roughly 647 KB; one without
+  it is roughly 219 KB.
 - **A handful of specific symbols are blank**, everything else renders fine:
   expected — see
   [Weird characters / encoding](#weird-characters--encoding).

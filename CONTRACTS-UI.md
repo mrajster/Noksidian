@@ -315,9 +315,10 @@ counter descending, so untouched characters keep the built-in order.
   upscale (`scaledEmoji`, keyed `"E|"+glyph+"|"+factor` in the shared `glyphCache`, so evicted
   on `setNote` like scaled text runs). The glyph paints at `x + 1`; a page/upscale that fails
   to load leaves the box blank (never a crash, never a fallback glyph).
-- **Where emoji render:** ONLY in `flowText`, the single place span text becomes words — so
-  paragraphs, headings, quotes, callouts, list items (bullet/task/numbered) and inline code
-  chips get color emoji. `flowText` gates each position with `Emoji.maybe` then acts on
+- **Where emoji render:** ONLY within the Viewer's markdown flow (`flowText`), the single
+  place span text becomes words — so paragraphs, headings, quotes, callouts, list items
+  (bullet/task/numbered) and inline code chips get color emoji. `flowText` gates each
+  position with `Emoji.maybe` then acts on
   `Emoji.match`: a glyph hit flushes the pending text as a word (existing `flowWord` path,
   leading/paint-lead-space semantics preserved) then emits an unbreakable emoji via `flowEmoji`;
   an `INVISIBLE` result consumes its units and draws nothing (zero-width joiners, variation

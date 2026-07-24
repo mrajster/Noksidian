@@ -154,6 +154,8 @@ The library is the home screen: the contents of one vault folder.
   hidden regardless).
 - The **ticker** across the title scrolls live sync status ("syncing...",
   "±3 pulled, 1 pushed, 0 merged", error messages). No ticker means sync is idle.
+- **Emoji in names** show as color glyphs, not boxes — same as in the note body (see
+  [Emoji](markdown-reference.md#emoji)).
 
 **Type-ahead.** Start typing a name and the selection jumps to it — `re` lands on `README.md`.
 A small **find:** pill at the corner of the list shows what you have typed so far, and **Clear**
@@ -233,8 +235,9 @@ hidden entirely.
 **Emoji.** Real Unicode emoji (flags, skin tones, families, and the rest of the RGI set)
 render as small color glyphs right in the note text, instead of the empty boxes the phone's
 own fonts would draw — see the [markdown reference](markdown-reference.md#emoji) for exactly
-what's covered. This applies only to the rendered note itself; the Library's file list and
-other chrome still show emoji as plain text.
+what's covered. File and folder names in the [library](#the-library) list render the same
+glyphs; screen titles, the status line, dialogs and other surrounding chrome still show
+emoji as plain text.
 
 **Scrolling.** D-pad **up/down** scrolls in 48 px steps. A scrollbar thumb
 on the right edge shows where you are. Press **0** (or *Menu → Top*) to jump back to the
