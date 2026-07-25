@@ -107,6 +107,29 @@ public final class TestX509 {
         return out;
     }
 
+    /**
+     * A fixture's key against X509.MAX_MODULUS. Three of the four keys in the
+     * live path are EXACTLY at the cap, so "at" has to pass - what must not
+     * pass silently is a fixture that has grown PAST it, because from the
+     * phone that looks like nothing at all: publicKey() throws, verifyChain
+     * returns false, and every request quietly falls back to the bridge with
+     * no user-visible reason. Hence a spelled-out failure rather than a bare
+     * assertion name.
+     */
+    static void capHeadroom(X509 c, String what) {
+        if (c.modulus.length > X509.MAX_MODULUS) {
+            throw new RuntimeException("FAIL: the " + what + " now carries a "
+                    + (c.modulus.length * 8) + "-bit RSA key, PAST X509.MAX_MODULUS ("
+                    + (X509.MAX_MODULUS * 8) + "-bit). Nothing is wrong with the"
+                    + " certificate: the cap is what rejects it, so the direct TLS path"
+                    + " will fail closed on every request and fall back to the bridge."
+                    + " Raise MAX_MODULUS - and re-measure, since a modexp costs"
+                    + " O(exponent bits * modulus bits^2) and there is no timeout in the"
+                    + " handshake - or refresh test/fixtures/github-chain-*.der.");
+        }
+        check(c.modulus.length <= X509.MAX_MODULUS, what + " key within MAX_MODULUS");
+    }
+
     static boolean contains(String[] a, String s) {
         if (a == null) {
             return false;
@@ -326,6 +349,22 @@ public final class TestX509 {
         check(leaf.tbs.length > 0 && leaf.signature.length == 384, "leaf sig is 3072-bit");
         check(ca2.notAfter > NOW, "root R46 still valid");
 
+        // MAX_MODULUS has ZERO headroom: three of these four keys are exactly
+        // at it. That is correct today and the bound must not be lowered, but
+        // if GitHub ever rotates to a larger key the direct path would start
+        // failing for a reason no error message explains - "X509: RSA modulus
+        // too large", from a certificate that is perfectly fine. So the
+        // failure is spelled out here instead of being discovered on a phone.
+        capHeadroom(leaf, "leaf");
+        capHeadroom(ca1, "intermediate 1");
+        capHeadroom(ca2, "intermediate 2");
+        capHeadroom(root, "pinned root");
+        // Same for the exponent whitelist: every certificate in the live path
+        // carries 0x010001, which is what makes "3 or 65537" affordable.
+        check(leaf.pubExp.length == 3 && ca1.pubExp.length == 3
+                && ca2.pubExp.length == 3 && root.pubExp.length == 3,
+                "the whole live path is e = 65537");
+
         // Signature verification, all three OIDs the chain actually uses.
         check(leaf.verifiedBy(ca1), "leaf verifiedBy ca1 (sha256)");
         check(ca1.verifiedBy(ca2), "ca1 verifiedBy ca2 (sha384)");
@@ -345,8 +384,11 @@ public final class TestX509 {
         check(!ca1.verifiedBy(leaf), "issuer/subject swapped rejected");
 
         byte[][] chain = new byte[][] { leafDer, ca1Der, ca2Der };
+        boolean[] skipped = new boolean[1];
         check(X509.verifyChain(chain, rootDer, "api.github.com", NOW), "real chain verifies");
-        check(!X509.clockSkipped, "clock not skipped when now > 0");
+        check(X509.verifyChain(chain, rootDer, "api.github.com", NOW, skipped),
+                "real chain verifies through the reporting overload");
+        check(!skipped[0], "clock not skipped when now > 0");
         check(X509.verifyChain(chain, rootDer, "github.com", NOW), "apex host via 2nd SAN");
         check(X509.verifyChain(new byte[][] { leafDer, ca1Der, ca2Der, rootDer },
                 rootDer, "api.github.com", NOW), "chain that includes the root itself");
@@ -367,15 +409,38 @@ public final class TestX509 {
         check(!X509.verifyChain(new byte[0][], rootDer, "api.github.com", NOW), "empty chain");
         check(!X509.verifyChain(chain, null, "api.github.com", NOW), "null root");
 
-        byte[][] tooLong = new byte[11][];
+        byte[][] tooLong = new byte[X509.MAX_CHAIN + 1][];
         for (int i = 0; i < tooLong.length; i++) {
             tooLong[i] = leafDer;
         }
         check(!X509.verifyChain(tooLong, rootDer, "api.github.com", NOW), "chain length cap");
+        // The live path is 3 presented certificates (4 when the peer includes
+        // the root), so MAX_CHAIN has two links of headroom above reality.
+        check(chain.length + 2 <= X509.MAX_CHAIN, "MAX_CHAIN leaves room for a rotation");
 
         // Unset device clock: dates skipped, signatures never skipped.
         check(X509.verifyChain(chain, rootDer, "api.github.com", 0L), "now == 0 skips dates");
-        check(X509.clockSkipped, "clockSkipped flag set");
+        check(X509.verifyChain(chain, rootDer, "api.github.com", 0L, skipped),
+                "now == 0 skips dates (reporting overload)");
+        check(skipped[0], "clock skip reported");
+        // Per-verification, not a static field left over from the last
+        // handshake: the same array must read false again on the next call.
+        check(X509.verifyChain(chain, rootDer, "api.github.com", NOW, skipped),
+                "verifies again with a real clock");
+        check(!skipped[0], "the flag is per-verification, not sticky");
+        // Two verifications, two answers, neither overwriting the other -
+        // which a static boolean could not promise once Settings' connection
+        // test started running beside Sync's worker thread.
+        boolean[] a = new boolean[1];
+        boolean[] b = new boolean[1];
+        X509.verifyChain(chain, rootDer, "api.github.com", 0L, a);
+        X509.verifyChain(chain, rootDer, "api.github.com", NOW, b);
+        check(a[0] && !b[0], "two verifications keep separate answers");
+        // The reporting parameter is optional in both degenerate forms.
+        check(X509.verifyChain(chain, rootDer, "api.github.com", NOW, null),
+                "null report array is allowed");
+        check(X509.verifyChain(chain, rootDer, "api.github.com", NOW, new boolean[0]),
+                "empty report array is allowed");
         check(X509.verifyChain(chain, rootDer, "api.github.com", -1L), "now < 0 skips dates");
         byte[][] badSig = new byte[][] { flip(leafDer, leafDer.length - 5), ca1Der, ca2Der };
         check(!X509.verifyChain(badSig, rootDer, "api.github.com", 0L),
@@ -606,6 +671,7 @@ public final class TestX509 {
         badKeys(rootKp, nb, na);
         keyBounds(rootKp, nb, na);
         modexpDos(rootKp, eeKp, synthRoot, nb, na);
+        exponentDos(rootKp, eeKp, synthRoot, nb, na);
         sha1Refused(rootKp, midKp, eeKp, synthRoot, nb, na);
         sanWithoutDnsName(rootKp, eeKp, synthRoot, nb, na);
     }
@@ -625,7 +691,7 @@ public final class TestX509 {
      */
     static void keyBounds(KeyPair rootKp, String nb, String na) throws Exception {
         byte[] e = { 0x01, 0x00, 0x01 };
-        check(X509.MAX_MODULUS == 512 && X509.MAX_EXPONENT == 4, "bounds are 4096-bit / 32-bit");
+        check(X509.MAX_MODULUS == 512, "modulus bound is 4096-bit");
 
         check(X509.parse(keyCert(rootKp, modulus(512), e, nb, na)).modulus.length == 512,
                 "4096-bit modulus accepted");
@@ -633,14 +699,29 @@ public final class TestX509 {
         checkThrows(keyCert(rootKp, modulus(2048), e, nb, na), "16384-bit modulus rejected");
 
         byte[] n2048 = modulus(256);
+        // The exponent is a WHITELIST of two values, not a length bound, and
+        // these are the cases that tell the two apart. A 4-octet exponent used
+        // to be accepted because it was inside MAX_EXPONENT = 4 - and
+        // 0xFFFFFFFF is 4 octets, 32 set bits, and 3.5x the modexp of the
+        // 65537 every real certificate carries (see exponentDos).
+        byte[] eMax = { 0x00, (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff };
+        checkThrows(keyCert(rootKp, n2048, eMax, nb, na), "e = 0xFFFFFFFF rejected");
         byte[] e4 = { 0x01, 0x00, 0x00, 0x01 };
-        check(X509.parse(keyCert(rootKp, n2048, e4, nb, na)).pubExp.length == 4,
-                "4-octet exponent accepted");
-        // A leading 0x00 pad is stripped by positive(), so 65537 written in
-        // five octets is still a three-octet exponent and must still be fine.
-        byte[] padded = { 0x00, 0x00, 0x01, 0x00, 0x01 };
-        check(X509.parse(keyCert(rootKp, n2048, padded, nb, na)).pubExp.length == 3,
-                "leading zeros do not count against the exponent bound");
+        checkThrows(keyCert(rootKp, n2048, e4, nb, na), "e = 0x01000001 rejected");
+        // Three octets, i.e. the same LENGTH as 65537: a length rule cannot
+        // tell these two apart and a value rule cannot confuse them.
+        byte[] e3max = { 0x00, (byte) 0xff, (byte) 0xff, (byte) 0xff };
+        checkThrows(keyCert(rootKp, n2048, e3max, nb, na), "e = 0xFFFFFF rejected");
+        byte[] near = { 0x01, 0x00, 0x03 };
+        checkThrows(keyCert(rootKp, n2048, near, nb, na), "e = 65539 rejected (one bit off)");
+        byte[] below = { 0x00, (byte) 0xff, (byte) 0xff };
+        checkThrows(keyCert(rootKp, n2048, below, nb, na), "e = 65535 rejected");
+        // 17 and 257 are odd, prime, and were once common; they are still not
+        // on the list, because the list is the set of exponents the pinned
+        // root's chain actually uses, not a set of reasonable-looking numbers.
+        checkThrows(keyCert(rootKp, n2048, new byte[] { 0x11 }, nb, na), "e = 17 rejected");
+        checkThrows(keyCert(rootKp, n2048, new byte[] { 0x01, 0x01 }, nb, na),
+                "e = 257 rejected");
         byte[] e5 = { 0x01, 0x00, 0x00, 0x00, 0x01 };
         checkThrows(keyCert(rootKp, n2048, e5, nb, na), "5-octet exponent rejected");
         byte[] eHuge = modulus(256);
@@ -648,16 +729,31 @@ public final class TestX509 {
 
         // An even exponent is not invertible mod phi(n), so it cannot be an
         // RSA public exponent at all - but it is a perfectly good way to spend
-        // the same arithmetic.
+        // the same arithmetic. The whitelist subsumes the old explicit checks
+        // for these, so they are kept as the regression they always were.
         byte[] even = { 0x01, 0x00, 0x02 };
         checkThrows(keyCert(rootKp, n2048, even, nb, na), "even exponent rejected");
         checkThrows(keyCert(rootKp, n2048, new byte[] { 0x02 }, nb, na), "e = 2 rejected");
         checkThrows(keyCert(rootKp, n2048, new byte[] { 0x01 }, nb, na), "e = 1 rejected");
         checkThrows(keyCert(rootKp, n2048, new byte[] { 0x00 }, nb, na), "e = 0 rejected");
-        // e = 3 is weak but legal and real certificates carry it; the bound
-        // must not quietly become "65537 only".
+
+        // The two that must still work, or the real chain stops verifying.
+        // 65537 is what every certificate under the pinned root carries; e = 3
+        // is weak but legal and the only other value the CA/Browser Forum
+        // baseline requirements have ever permitted.
+        check(X509.parse(keyCert(rootKp, n2048, e, nb, na)).pubExp.length == 3,
+                "e = 65537 accepted");
         check(X509.parse(keyCert(rootKp, n2048, new byte[] { 0x03 }, nb, na)).pubExp[0] == 3,
                 "e = 3 still accepted");
+        // A leading 0x00 pad is stripped by positive(), so 65537 written in
+        // five octets is the same value and must still be accepted - the check
+        // is on the number, not on the encoding it arrived in.
+        byte[] padded = { 0x00, 0x00, 0x01, 0x00, 0x01 };
+        check(X509.parse(keyCert(rootKp, n2048, padded, nb, na)).pubExp.length == 3,
+                "a padded 65537 is still 65537");
+        byte[] padded3 = { 0x00, 0x00, 0x03 };
+        check(X509.parse(keyCert(rootKp, n2048, padded3, nb, na)).pubExp.length == 1,
+                "a padded 3 is still 3");
     }
 
     /** len octets of DER INTEGER content that read as a positive number with
@@ -723,6 +819,77 @@ public final class TestX509 {
         // Generous by a factor of ~30 against the 157s this used to take: the
         // claim being made is "no modexp ran", not a benchmark.
         check(dt < 5000L, "...and rejected without doing the arithmetic (" + dt + " ms)");
+    }
+
+    /**
+     * The same attack once the modulus bound has been imposed - and the reason
+     * the exponent is bounded by VALUE rather than by length.
+     *
+     * A 4096-bit modulus is legal and within MAX_MODULUS, so the only remaining
+     * dial is the exponent, and a 4-octet cap left e = 0xFFFFFFFF available:
+     * 32 set bits where 65537 has 2. Measured fresh from this source tree on a
+     * desktop JVM, one such modexp cost 72 ms against 20 ms for 65537, and a
+     * chain of ten such certificates - 12290 bytes on the wire, every link
+     * genuinely signed by an attacker who simply generated the key, so nothing
+     * short-circuits - billed 676 ms, i.e. roughly 68 SECONDS of E71 CPU with
+     * the radio up, per TCP connection, with no timeout anywhere to stop it.
+     *
+     * The whitelist takes that to zero: such a certificate is not a key this
+     * class will exponentiate, so it never becomes an X509 at all. The chain
+     * below is the full MAX_CHAIN length and is spliced so that, against the
+     * OLD code, the leaf's signature length would have matched the hostile
+     * modulus and the modexp really would have run - without that splice
+     * verifiedBy returns early and the test would pass either way.
+     */
+    static void exponentDos(KeyPair rootKp, KeyPair eeKp, byte[] synthRoot,
+            String nb, String na) throws Exception {
+        byte[] n4096 = modulus(512);
+        byte[] eMax = { 0x00, (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff };
+        byte[] hostileCa = makeCertRaw("Hostile CA", null, CA_ANY, KU_CA,
+                spkiRaw(OID_RSA_ENC, n4096, eMax), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(hostileCa.length < 1200, "the hostile CA is ~1KB of DER");
+        // Rejected at PARSE, which is the whole claim: not "rejected after the
+        // arithmetic", which would fix nothing.
+        checkThrows(hostileCa, "e = 0xFFFFFFFF CA rejected at parse");
+        // Same certificate with the one legal exponent: it parses, is a valid
+        // issuer, and costs a fifth as much. This control is what proves the
+        // rejection above is the exponent and not the 4096-bit modulus.
+        byte[] realCa = makeCertRaw("Hostile CA", null, CA_ANY, KU_CA,
+                spkiRaw(OID_RSA_ENC, n4096, new byte[] { 0x01, 0x00, 0x01 }),
+                "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        X509 ok = X509.parse(realCa);
+        check(ok.isCa && ok.keyCertSign && ok.modulus.length == 512,
+                "the same CA with e = 65537 is a valid 4096-bit issuer");
+
+        byte[] leaf = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Hostile CA", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        // 512 octets, below the modulus (which starts 0x11) so the "s < n"
+        // range check cannot short-circuit the modexp either.
+        byte[] sig = new byte[512];
+        sig[0] = 0x0f;
+        for (int i = 1; i < sig.length; i++) {
+            sig[i] = (byte) 0xff;
+        }
+        byte[] forged = spliceSignature(leaf, 256, sig);
+
+        byte[][] chain = new byte[X509.MAX_CHAIN][];
+        chain[0] = forged;
+        for (int i = 1; i < chain.length; i++) {
+            chain[i] = hostileCa;
+        }
+        long t0 = System.currentTimeMillis();
+        check(!X509.verifyChain(chain, synthRoot, "api.github.com", NOW),
+                "a MAX_CHAIN-long chain of 0xFFFFFFFF-exponent certs is rejected");
+        long dt = System.currentTimeMillis() - t0;
+        // Loose on purpose: the load-bearing assertion is the parse rejection
+        // above, and a bogus-signature chain only ever billed ONE modexp
+        // anyway (verifyChain returns on the first failed link). What this
+        // bound catches is a regression that puts the arithmetic back in front
+        // of the check - the ten-cert version of this chain took 676 ms.
+        check(dt < 1000L, "...without doing any of the arithmetic (" + dt + " ms)");
     }
 
     // ---- 6. SHA-1 is refused for certificate signatures --------------------
@@ -1107,6 +1274,11 @@ public final class TestX509 {
      * from anywhere. Every intermediate here carries the same key and is
      * signed by that same key, so each link genuinely verifies; only the count
      * changes between the two assertions.
+     *
+     * It multiplies the exponent bound: MAX_CHAIN certificates is MAX_CHAIN
+     * unauthenticated modexps, all of them billed before the chain is found
+     * not to reach the pinned root. Written against X509.MAX_CHAIN rather than
+     * a literal so that halving it again needs no edit here.
      */
     static void depthCap(KeyPair rootKp, KeyPair midKp, KeyPair eeKp,
             byte[] synthRoot, String nb, String na) throws Exception {
@@ -1122,22 +1294,24 @@ public final class TestX509 {
                 midKp.getPublic(), "Synth CA", midKp.getPrivate(),
                 "SHA256withRSA", OID_SHA256_RSA, nb, na);
 
-        byte[][] ten = new byte[10][];
-        ten[0] = leaf;
-        for (int i = 1; i < 9; i++) {
-            ten[i] = caMid;
-        }
-        ten[9] = caTop;
-        check(X509.verifyChain(ten, synthRoot, "api.github.com", NOW),
-                "10-deep chain is accepted");
+        check(X509.MAX_CHAIN == 5, "MAX_CHAIN is 5");
 
-        byte[][] eleven = new byte[11][];
-        eleven[0] = leaf;
-        for (int i = 1; i < 10; i++) {
-            eleven[i] = caMid;
+        byte[][] atCap = new byte[X509.MAX_CHAIN][];
+        atCap[0] = leaf;
+        for (int i = 1; i < atCap.length - 1; i++) {
+            atCap[i] = caMid;
         }
-        eleven[10] = caTop;
-        check(!X509.verifyChain(eleven, synthRoot, "api.github.com", NOW),
-                "11-deep chain hits MAX_CHAIN");
+        atCap[atCap.length - 1] = caTop;
+        check(X509.verifyChain(atCap, synthRoot, "api.github.com", NOW),
+                "a MAX_CHAIN-deep chain is accepted");
+
+        byte[][] overCap = new byte[X509.MAX_CHAIN + 1][];
+        overCap[0] = leaf;
+        for (int i = 1; i < overCap.length - 1; i++) {
+            overCap[i] = caMid;
+        }
+        overCap[overCap.length - 1] = caTop;
+        check(!X509.verifyChain(overCap, synthRoot, "api.github.com", NOW),
+                "one deeper hits MAX_CHAIN");
     }
 }

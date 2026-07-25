@@ -26,10 +26,10 @@ import nok.core.Utf8;
  *     keyUsage at all, keyCertSign, and its pathLenConstraint covers the
  *     number of intermediates below it;
  *   - the whole chain is inside its validity window at `now`, unless the
- *     device clock is unset (see clockSkipped);
- *   - the chain is at most MAX_CHAIN long and every key in it is inside
- *     MAX_MODULUS/MAX_EXPONENT (see publicKey), so a hostile peer cannot bill
- *     us for unbounded modexps.
+ *     device clock is unset (see the clockSkippedOut overload of verifyChain);
+ *   - the chain is at most MAX_CHAIN long, every modulus is at most
+ *     MAX_MODULUS octets and every public exponent is exactly 3 or 65537 (see
+ *     publicKey), so a hostile peer cannot bill us for unbounded modexps.
  *
  * The CA:TRUE check is not decoration. Without it, anyone holding ANY
  * end-entity certificate issued under the pinned root - trivially purchased -
@@ -51,15 +51,28 @@ import nok.core.Utf8;
  */
 public final class X509 {
 
-    /** Longest certificate list this will look at, presented chain only. */
-    public static final int MAX_CHAIN = 10;
+    /**
+     * Longest certificate list this will look at, presented chain only.
+     *
+     * Five, not ten: every certificate in the list costs one unauthenticated
+     * modexp (see publicKey), so this number multiplies the worst case a peer
+     * can bill us for. GitHub presents three - leaf, two Sectigo
+     * intermediates - and the pinned root is not presented at all, so five
+     * leaves two spare links for a rotation that adds depth while halving the
+     * ceiling. Also the bound TlsClient parses the Certificate message
+     * against, so a longer list is refused before it is even split up.
+     */
+    public static final int MAX_CHAIN = 5;
 
     /**
-     * Ceilings on an RSA public key, in octets: 4096-bit modulus, 32-bit
-     * exponent. Both are cost bounds, not correctness ones - see publicKey.
+     * Ceiling on an RSA modulus, in octets (4096-bit). A cost bound, not a
+     * correctness one - see publicKey. There is ZERO headroom in it: GitHub's
+     * leaf, the second intermediate and the pinned root are all exactly 512
+     * octets, so it must never be lowered, and TestX509 fails loudly if a
+     * fixture ever reaches it (which is what a GitHub rotation to a larger key
+     * would look like from here).
      */
     public static final int MAX_MODULUS = 512;
-    public static final int MAX_EXPONENT = 4;
 
     // AlgorithmIdentifier OIDs, DER contents only (no 06 xx tag/length).
     // sha1WithRSAEncryption (1.2.840.113549.1.1.5) is deliberately absent; see
@@ -132,19 +145,6 @@ public final class X509 {
     /** keyUsage keyCertSign. True when the extension is absent, since an
      *  omitted keyUsage constrains nothing (RFC 5280 4.2.1.3). */
     public boolean keyCertSign = true;
-
-    /**
-     * Set by every verifyChain call: true when `now` was <= 0, i.e. the device
-     * clock is unset and the validity windows were NOT checked. Signature and
-     * pinning checks are never skipped, so a chain accepted with this flag set
-     * is still authenticated - it merely might be expired or not yet valid,
-     * which the caller should surface.
-     *
-     * Static because verifyChain is static and returns a plain boolean. Only
-     * one handshake runs at a time in this app; a second concurrent
-     * verifyChain would overwrite it.
-     */
-    public static boolean clockSkipped;
 
     private X509() {
     }
@@ -256,27 +256,45 @@ public final class X509 {
         // inside MAX_HANDSHAKE_MSG - measured 157 SECONDS on a desktop JVM, so
         // on the E71 it would pin the CPU and the radio until the battery gave
         // out. There is no timeout anywhere below this line to stop it.
-        //
-        // Nothing real comes close: the pinned root and GitHub's leaf are both
-        // 4096-bit with e = 65537, i.e. 512 and 3 octets. A key past these
-        // bounds is refused before any arithmetic touches it.
         if (modulus.length > MAX_MODULUS) {
             throw new TlsException("X509: RSA modulus too large");
         }
-        if (pubExp.length > MAX_EXPONENT) {
-            throw new TlsException("X509: RSA exponent too large");
+        // The exponent is bounded by VALUE, not by length, and that is the
+        // whole point. Bounding the length at 4 octets still admits
+        // e = 0xFFFFFFFF, which is 32 set bits where 65537 has 2: measured on a
+        // desktop JVM, one modexp against a 4096-bit modulus costs 72 ms at
+        // e = 0xFFFFFFFF against 20 ms at e = 65537, and a MAX_CHAIN-long list
+        // of such keys - all of them signed by an attacker who simply generated
+        // them, so every link verifies and none short-circuits - billed 676 ms
+        // for 12KB on the wire, i.e. about 68 SECONDS of E71 CPU with the radio
+        // up per TCP connection. A length cap cannot fix that; a value cap can.
+        //
+        // 3 and 65537 are not a guess at what is reasonable, they are the whole
+        // population: GitHub's leaf, both Sectigo intermediates and the pinned
+        // USERTrust root all carry 0x010001, and 3 is the only other exponent
+        // the CA/Browser Forum baseline requirements have ever permitted. The
+        // whitelist also subsumes two checks it replaces - an even exponent
+        // (not invertible mod phi(n), so not an RSA public exponent at all) and
+        // e < 3, where e = 1 makes the "signature" the encoded block itself, so
+        // anyone can mint one (see unitExponentForgery in TestX509).
+        //
+        // If a future GitHub certificate ever carries something else, the
+        // direct path fails closed and falls back to the bridge; TestX509
+        // asserts the live chain against this, so the break would show up in a
+        // test run rather than on the phone.
+        if (!allowedExponent(pubExp)) {
+            throw new TlsException("X509: RSA exponent is not 3 or 65537");
         }
-        // e must be odd (an even exponent is not invertible mod phi(n), so it
-        // cannot be an RSA public exponent at all) and at least 3: with e = 1
-        // the "signature" IS the encoded block, so anyone could mint one. Both
-        // are cheap to state here, and stating them makes the whole exponent
-        // range this class will ever exponentiate a legitimate one.
-        if ((pubExp[pubExp.length - 1] & 1) == 0) {
-            throw new TlsException("X509: even RSA exponent");
+    }
+
+    /** True for exactly e = 3 and e = 65537. pubExp has already had any
+     *  leading zero octets stripped by positive(), so those two values have
+     *  exactly one encoding each here. */
+    private static boolean allowedExponent(byte[] e) {
+        if (e.length == 1) {
+            return e[0] == 3;
         }
-        if (pubExp.length == 1 && (pubExp[0] & 0xff) < 3) {
-            throw new TlsException("X509: RSA exponent too small");
-        }
+        return e.length == 3 && e[0] == 0x01 && e[1] == 0x00 && e[2] == 0x01;
     }
 
     /** DER INTEGER contents as an unsigned big-endian magnitude. A leading
@@ -667,7 +685,33 @@ public final class X509 {
      */
     public static boolean verifyChain(byte[][] derChain, byte[] pinnedRootDer,
             String host, long now) {
-        clockSkipped = now <= 0;
+        return verifyChain(derChain, pinnedRootDer, host, now, null);
+    }
+
+    /**
+     * As above, but reporting through clockSkippedOut[0] whether the validity
+     * windows were checked at all: true means `now` was <= 0, i.e. the device
+     * clock is unset and the dates were SKIPPED. Signature and pinning checks
+     * are never skipped, so a chain accepted with the flag set is still
+     * authenticated - it merely might be expired or not yet valid, which a
+     * caller that wants to warn the user has to ask for. The value is only
+     * meaningful when this method returned true, and clockSkippedOut may be
+     * null (or empty) when the caller does not care.
+     *
+     * An out-parameter rather than the static field this used to be: a static
+     * was only ever correct because one handshake ran at a time, and that
+     * assumption already wore thin once Settings' connection test started
+     * spawning its own thread beside Sync's worker. Nothing consults it yet -
+     * TlsClient calls the four-argument form - so this is a hook, deliberately
+     * left in place rather than deleted, for the day the UI surfaces "the
+     * certificate could not be date-checked because the phone clock is unset".
+     */
+    public static boolean verifyChain(byte[][] derChain, byte[] pinnedRootDer,
+            String host, long now, boolean[] clockSkippedOut) {
+        boolean clockSkipped = now <= 0;
+        if (clockSkippedOut != null && clockSkippedOut.length > 0) {
+            clockSkippedOut[0] = clockSkipped;
+        }
         if (derChain == null || derChain.length == 0 || derChain.length > MAX_CHAIN
                 || pinnedRootDer == null) {
             return false;

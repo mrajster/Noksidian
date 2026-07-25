@@ -10,6 +10,7 @@ import java.util.Hashtable;
 import javax.microedition.io.Connector;
 import javax.microedition.io.HttpConnection;
 
+import nok.core.BodyCap;
 import nok.core.Utf8;
 
 /**
@@ -54,6 +55,18 @@ import nok.core.Utf8;
  * been written to a now-dead connection and there is no general-purpose way
  * to know whether replaying it is safe, so non-GET redirects are handed back
  * to the caller as-is.
+ *
+ * Response bodies are capped, by EVERY reader here and on both transports: a
+ * declared Content-Length, an unframed read to EOF, and the running total of a
+ * chunked body all go through nok.core.BodyCap.accepts. The number and that
+ * predicate live in nok.core rather than here because this class imports
+ * javax.microedition and so cannot be compiled by ./test.sh at all - the same
+ * reason nok.core.Fallback holds the transport decision. See BodyCap for why
+ * there is a ceiling and why it is 256KB; what is left here is the wiring,
+ * which test/manual/HttpCaps.java covers. DEPENDENT CONSTANT:
+ * nok.sync.Sync.MAX_BLOB gates a FILE size, and the blobs API body carrying
+ * that file is about 1.37x it once base64'd into JSON, so BodyCap bounds
+ * MAX_BLOB at roughly 3/4 of itself - not the other way round.
  */
 public final class Http {
 
@@ -63,15 +76,6 @@ public final class Http {
      * hop is another full connection setup over a phone radio.
      */
     private static final int MAX_REDIRECTS = 3;
-
-    /**
-     * Ceiling on a body allocated up front from a declared length
-     * (Content-Length, or a chunk header on the direct path). It guards that
-     * single allocation against a bogus or hostile number - it is NOT a
-     * heap-safety limit, since 16MB is already far past the ~2MB heap; what
-     * keeps this safe in practice is that notes and blobs are small.
-     */
-    private static final int MAX_DECLARED_BODY = 16777216;
 
     /**
      * Ceilings on a response header block, for the direct path only (the MIDP
@@ -150,10 +154,11 @@ public final class Http {
                     // Reassigning the local only: stripAuthorization returns a
                     // copy, so the Hashtable the caller passed in is never
                     // mutated behind its back.
-                    if (headers != null && !authority(cur).equals(authority(next))) {
-                        // Cross-host redirect: never forward credentials to a
-                        // foreign host (mirrors curl CVE-2018-1000007 / Go /
-                        // python-requests). Same-host redirects keep auth so
+                    if (headers != null && !sameOrigin(cur, next)) {
+                        // Cross-origin redirect: never forward credentials to a
+                        // foreign host, or to the same host over a WEAKER
+                        // scheme (mirrors curl CVE-2018-1000007 / Go /
+                        // python-requests). Same-origin redirects keep auth so
                         // e.g. GitHub 301s for renamed private repos still work.
                         headers = stripAuthorization(headers);
                     }
@@ -197,6 +202,35 @@ public final class Http {
         }
         String a = (end < 0) ? url.substring(start) : url.substring(start, end);
         return a.toLowerCase();
+    }
+
+    /** Lowercased scheme of an absolute URL ("https"), or "" when there is
+     *  none. Compared, never trusted: onceDirect does its own https check. */
+    private static String scheme(String url) {
+        int i = url.indexOf("://");
+        return (i < 0) ? "" : url.substring(0, i).toLowerCase();
+    }
+
+    /**
+     * True when two URLs share a scheme AND an authority, which is the
+     * question the Authorization header actually turns on. Comparing the
+     * authority alone - as this did - made https://api.github.com/x and
+     * http://api.github.com/x equal, so a 302 from https to http kept the
+     * user's GitHub token and then sent it in cleartext. That is the scheme
+     * downgrade curl fixed as CVE-2018-1000007 and that Go and requests both
+     * strip on. The direct transport would refuse the http hop anyway
+     * (onceDirect is https-only), but the bridge transport has no such guard,
+     * and the rule this app is built to keep - the token never goes on the
+     * network in the clear - has to hold on both.
+     *
+     * Two hosts differing only in an explicit default port ("host" vs
+     * "host:443") count as different origins here. That is the conservative
+     * direction: it drops a credential that could have been kept, which costs
+     * a 401 at worst and nothing in this deployment, since GitHub does not
+     * redirect between those two forms.
+     */
+    private static boolean sameOrigin(String a, String b) {
+        return scheme(a).equals(scheme(b)) && authority(a).equals(authority(b));
     }
 
     /** Shallow copy of headers with any Authorization key removed (case-insensitive). */
@@ -296,15 +330,22 @@ public final class Http {
                 try {
                     long len = hc.getLength();
                     // A known length lets us allocate the array once at the
-                    // exact size instead of growing a buffer; MAX_DECLARED_BODY
-                    // guards that single up-front allocation (see the constant).
+                    // exact size instead of growing a buffer. An OVERSIZE one
+                    // is refused here rather than handed to readAll: reading a
+                    // body the server has already told us will not fit only
+                    // spends the radio to arrive at the same failure, and it
+                    // used to be the way to reach the uncapped reader.
                     // getLength() returns -1 whenever the length is unknown
                     // (chunked responses), so readAll() is a normal path here,
-                    // not an exotic one.
-                    if (len >= 0 && len <= MAX_DECLARED_BODY) {
+                    // not an exotic one - and it is capped too. Note the order:
+                    // "unknown" is answered first, so it is never confused with
+                    // "unacceptable", which is the confusion the old code made.
+                    if (len < 0) {
+                        r.body = readAll(in);
+                    } else if (BodyCap.accepts(len)) {
                         r.body = readN(in, (int) len);
                     } else {
-                        r.body = readAll(in);
+                        throw new IOException("body too large: " + len);
                     }
                 } catch (IOException e) {
                     throw new IOException("read body " + url + ": " + e.toString());
@@ -502,6 +543,19 @@ public final class Http {
         // layer that HttpConnection used to police on the bridge path.
         if (!requestLineSafe(method) || !requestLineSafe(target)) {
             throw new IOException("direct: illegal request line");
+        }
+        // The Host header was the one header written below WITHOUT this check,
+        // even though it is assembled from a URL that can arrive in a Location
+        // header. readLine strips a single trailing CR, so an INTERIOR bare CR
+        // in a redirect target survives into the authority and was emitted as
+        // "Host: api.github.com:443<CR><CR><LF>". No LF can reach here - it is
+        // what terminates the line readLine returned - so this was not request
+        // splitting, and TlsSocket still connects to the genuine pinned host;
+        // it was simply a hole in the header the CR/LF guard exists to protect.
+        // requestLineSafe rather than hasCtl because an authority is the same
+        // kind of field as a request target: a space in it is as wrong as a CR.
+        if (hostHeader == null || !requestLineSafe(hostHeader)) {
+            throw new IOException("direct: illegal Host header");
         }
         StringBuffer sb = new StringBuffer(256);
         sb.append(method).append(' ').append(target).append(" HTTP/1.1\r\n");
@@ -730,13 +784,20 @@ public final class Http {
             try {
                 n = Integer.parseInt(contentLength.trim());
             } catch (NumberFormatException e) {
-                n = -1; // unparseable: fall through to reading until EOF
+                // Fatal, NOT a fall-through to readAll. This branch used to be
+                // inverted in exactly the way that matters: an HONEST length
+                // took the capped reader while "-5", "99999999999", "cheese"
+                // or "" fell through to the uncapped one, so declaring
+                // something absurd was how a server got past the cap.
+                throw new IOException("direct: bad Content-Length '"
+                        + clipLine(contentLength) + "'");
             }
-            if (n >= 0 && n <= MAX_DECLARED_BODY) {
-                return readN(in, n);
+            if (!BodyCap.accepts(n)) {
+                throw new IOException("direct: Content-Length out of range " + n);
             }
+            return readN(in, n);
         }
-        // No usable framing header: "Connection: close" makes EOF the
+        // No framing header at all: "Connection: close" makes EOF the
         // delimiter, which is exactly what readAll assumes.
         return readAll(in);
     }
@@ -749,9 +810,10 @@ public final class Http {
         ByteArrayOutputStream bo = new ByteArrayOutputStream(4096);
         // One reusable transfer buffer for the whole body. Reading a chunk
         // into an array of its own would mean a second full-size copy live
-        // beside the growing ByteArrayOutputStream, and GitHub is free to
-        // send a 1MB blob as one chunk - which on a ~2MB heap is the
-        // difference between working and an OutOfMemoryError.
+        // beside the growing ByteArrayOutputStream, and GitHub is free to send
+        // a whole blob as one chunk - which on a ~2MB heap is the difference
+        // between working and an OutOfMemoryError. The chunk header is capped
+        // at BodyCap.MAX_BODY below, so that copy is bounded by it too.
         byte[] buf = new byte[4096];
         int total = 0;
         while (true) {
@@ -771,7 +833,7 @@ public final class Http {
             } catch (NumberFormatException e) {
                 throw new IOException("direct: bad chunk size '" + clipLine(line) + "'");
             }
-            if (n < 0 || n > MAX_DECLARED_BODY) {
+            if (!BodyCap.accepts(n)) {
                 throw new IOException("direct: bad chunk size " + n);
             }
             if (n == 0) {
@@ -781,7 +843,7 @@ public final class Http {
             // Same ceiling applied to the running total: a stream of valid
             // chunks that simply never ends must not grow the buffer past what
             // a single declared body would have been allowed to be.
-            if (total > MAX_DECLARED_BODY) {
+            if (!BodyCap.accepts(total)) {
                 throw new IOException("direct: chunked body too large");
             }
             int left = n;
@@ -873,20 +935,30 @@ public final class Http {
         return t;
     }
 
-    // Used when Content-Length is absent (chunked responses) or implausible.
+    // Used when the length is not declared at all, which for GitHub means
+    // every chunked response, so this is a normal path and not an exotic one.
     // The chunk size is a compromise: big enough to keep the syscall count
     // down, small enough that the transient buffer plus the growing
     // ByteArrayOutputStream stay affordable in a ~2MB heap.
-    /** Reads to EOF in 4KB chunks. */
+    /** Reads to EOF in 4KB chunks, up to BodyCap.MAX_BODY. */
     private static byte[] readAll(InputStream in) throws IOException {
         ByteArrayOutputStream bo = new ByteArrayOutputStream(4096);
         byte[] buf = new byte[4096];
+        int total = 0;
         while (true) {
             int r = in.read(buf, 0, buf.length);
             if (r < 0) {
                 break;
             }
             if (r > 0) {
+                total += r;
+                // Checked BEFORE the write, so the buffer never grows past the
+                // ceiling even by one doubling. Without this the only limit on
+                // a server that just keeps sending is the heap itself, and
+                // finding that limit is an OutOfMemoryError, not an IOException.
+                if (!BodyCap.accepts(total)) {
+                    throw new IOException("body too large");
+                }
                 bo.write(buf, 0, r);
             }
         }

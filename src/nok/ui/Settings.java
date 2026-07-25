@@ -7,6 +7,7 @@ import javax.microedition.lcdui.Font;
 import javax.microedition.lcdui.Graphics;
 
 import nok.NoksidianMIDlet;
+import nok.core.Fallback;
 import nok.core.Json;
 import nok.core.Path;
 import nok.sys.Config;
@@ -47,6 +48,15 @@ import nok.sys.HttpResp;
  * restart), both of which would block the UI for seconds if run inline.
  * Neither touches the rows Vector: Test works from values snapshotted into
  * finals and reports through a UiDialog, the restart returns nothing.</p>
+ *
+ * <p>Two of the choice rows can only be cycled INTO their dangerous value
+ * through a confirmation: gh.fallback (letting the cleartext bridge rescue a
+ * failed direct connection) and gh.tokenguard (letting the GitHub token onto
+ * a plain-http transport at all). Both carry a warning glyph in the label -
+ * which is why every label on this screen is painted through
+ * {@link EmojiText}, not {@link Ui#clip}, since clip strips exactly the
+ * characters the warning is made of. Cycling back to the safe value is
+ * unconfirmed; declining reverts the row so nothing is accepted silently.</p>
  */
 public final class Settings extends UiScreen
         implements UiInputOwner, UiMenuOwner, UiDialogOwner {
@@ -87,6 +97,24 @@ public final class Settings extends UiScreen
     private static final String[] VAL_ON_OFF = { "1", "0" };
     private static final String[] OFF_ON = { "Off", "On" };
     private static final String[] VAL_OFF_ON = { "0", "1" };
+    // The token-guard row is worded as the DANGEROUS direction ("send the
+    // token unencrypted?"), because that is the answer the user is consenting
+    // to; its value table is therefore inverted, so label index 0 ("No")
+    // stores gh.tokenguard = "1", the armed default, and index 0 keeps
+    // holding the default exactly like every other pair here.
+    private static final String[] NO_YES = { "No", "Yes" };
+    private static final String[] VAL_GUARD = { "1", "0" };
+
+    /**
+     * U+26A0 U+FE0F, the warning sign in its emoji presentation, as escapes -
+     * every source file in this repo is ASCII, and a literal here would also
+     * be at the mercy of whatever encoding javac was handed. It is in the
+     * bundled glyph pack (id 3463), so {@link EmojiText} blits it in color;
+     * with no pack it is dropped like any other emoji and the label reads as
+     * plain words. It appears in row labels only: {@link UiDialog} paints its
+     * text with plain drawString, where this would be two missing-glyph boxes.
+     */
+    private static final String WARN = "\u26A0\uFE0F ";
     private static final String[] INT_LABELS =
             { "5 min", "15 min", "30 min", "60 min" };
     private static final String[] INT_VALS = { "5", "15", "30", "60" };
@@ -200,6 +228,14 @@ public final class Settings extends UiScreen
     private final String themeAtOpen;
     /** True once Save committed the on-screen values. */
     private boolean committed;
+    /** Choice row whose newly-cycled DANGEROUS value is waiting on a consent
+     *  dialog, plus the index to restore if the answer is No. Non-null is
+     *  also what tells dialogResult that the dialog reporting back is a
+     *  consent prompt and not the Save confirmation, which is the only other
+     *  dialog owned by this screen. Event-thread only: the dialog is a modal
+     *  Canvas, so no second prompt can be open at once. */
+    private Row consentRow;
+    private int consentUndo;
 
     public Settings(NoksidianMIDlet m) {
         super(m, "Settings");
@@ -339,10 +375,21 @@ public final class Settings extends UiScreen
         // rides on the app's own TLS client.
         Row direct = new Row();
         direct.type = T_INFO;
-        direct.label = "Direct TLS: no bridge, falls back to it";
+        direct.label = "Direct TLS: no bridge, no silent fallback";
         rows.addElement(direct);
         rows.addElement(choiceRow("Direct GitHub (beta)", "gh.direct", OFF_ON,
                 VAL_OFF_ON, "0"));
+        // The two rows the whole consent machinery exists for. They sit here,
+        // under the transport they qualify, rather than beside the API URL
+        // they punish - the question "may my token cross the LAN in the
+        // clear?" only makes sense next to the answer "or use direct TLS".
+        // Both default to the safe end and both hold the warning glyph, so
+        // the dangerous value is visible on the form, not only in the dialog
+        // that was agreed to once, months ago.
+        rows.addElement(choiceRow(WARN + "Allow bridge fallback", "gh.fallback",
+                OFF_ON, VAL_OFF_ON, "0"));
+        rows.addElement(choiceRow(WARN + "Send token unencrypted",
+                "gh.tokenguard", NO_YES, VAL_GUARD, "1"));
         rows.addElement(choiceRow("Theme", "ui.theme", THEME_LABELS,
                 THEME_VALS, "light"));
         rows.addElement(fontRow());
@@ -491,6 +538,17 @@ public final class Settings extends UiScreen
      * Paints one row as "label ... value", the value right-aligned. Identity
      * comparison against encInfoRow makes the encryption status self-updating
      * without anyone having to rebuild the form after a crypto flow.
+     *
+     * Labels go through EmojiText.drawClipped rather than Ui.clip, matching
+     * UiList/Library/VaultPicker. Ui.clip calls Ui.plain first, which DROPS
+     * the surrogate/variation-selector range - so the warning glyph on the two
+     * security rows would have vanished without a trace, leaving a bare
+     * "Send token unencrypted" that reads like any other preference. Called
+     * after paintBody has already filled the selection background, so the
+     * blitted glyph sits on top of the highlight rather than under it. In a
+     * build with no glyph pack drawClipped IS g.drawString(Ui.clip(...)), so
+     * every other row is pixel-identical either way; values keep using
+     * Ui.clip, being ASCII by construction.
      */
     private void paintRow(Graphics g, Font f, Row r, int x, int y, int w,
             boolean selRow) {
@@ -508,8 +566,7 @@ public final class Settings extends UiScreen
         String val = rowValue(r);
         if (val == null) {
             g.setColor(labelColor);
-            g.drawString(Ui.clip(label, f, w), x, y,
-                    Graphics.TOP | Graphics.LEFT);
+            EmojiText.drawClipped(g, label, f, x, y, w);
             return;
         }
         // The value may take at most two thirds of the row; the label then
@@ -524,8 +581,7 @@ public final class Settings extends UiScreen
             labMax = 20;
         }
         g.setColor(labelColor);
-        g.drawString(Ui.clip(label, f, labMax), x, y,
-                Graphics.TOP | Graphics.LEFT);
+        EmojiText.drawClipped(g, label, f, x, y, labMax);
         // Choice values signal the active setting in the accent color;
         // free-text values stay muted.
         g.setColor(r.type == T_CHOICE ? Theme.accent : Theme.dimText);
@@ -634,6 +690,7 @@ public final class Settings extends UiScreen
      *  (idx - 1) % n at index 0 would yield -1. */
     private void cycleChoice(Row r, int d) {
         int n = r.choiceVals.length;
+        int was = r.choiceIdx;
         r.choiceIdx = (r.choiceIdx + d + n) % n;
         if ("ui.theme".equals(r.key)) {
             // Live preview: Theme reads Config's in-memory table, so update it
@@ -642,6 +699,52 @@ public final class Settings extends UiScreen
             Theme.load();
         }
         repaint();
+        // Nothing here is persisted until Save, so the value the row now shows
+        // has no effect yet - which is what makes "confirm before it takes
+        // effect" and "revert visibly on No" the same act. The repaint above
+        // runs first on purpose: the dialog dims a snapshot of this screen, so
+        // the row is already showing what is being agreed to behind the box.
+        String warn = consentText(r);
+        if (warn != null) {
+            consentRow = r;
+            consentUndo = was;
+            new UiDialog(m, this, consentTitle(r), warn, UiDialog.YES_NO,
+                    this).show();
+        }
+    }
+
+    /**
+     * The confirmation a row's NEW value demands, or null when it is the safe
+     * value (cycling back needs no ceremony). Deliberately says what an
+     * attacker GETS rather than that a setting is "less secure": the token is
+     * a live credential to every repo it can reach, and the notes are the
+     * whole vault.
+     *
+     * Plain words, no glyph: UiDialog paints its message with drawString via
+     * Ui.wrap, so the warning sign that renders in the row label would be two
+     * missing-glyph boxes here.
+     */
+    private static String consentText(Row r) {
+        String v = r.choiceVals[r.choiceIdx];
+        if ("gh.fallback".equals(r.key) && "1".equals(v)) {
+            return "If the direct connection fails, requests are re-sent over"
+                    + " the bridge in plain text. Anyone on the network can"
+                    + " then read your GitHub token and every note, and can"
+                    + " break the direct connection on purpose to force it."
+                    + " Allow that?";
+        }
+        if ("gh.tokenguard".equals(r.key) && "0".equals(v)) {
+            return "The bridge sends your GitHub token in plain text. Anyone"
+                    + " on the network can copy it and read, change or delete"
+                    + " every note in the repo. Send it anyway?";
+        }
+        return null;
+    }
+
+    /** Title for consentText's prompt; only called when that returned non-null. */
+    private static String consentTitle(Row r) {
+        return "gh.fallback".equals(r.key) ? "Allow fallback?"
+                : "Send token in the clear?";
     }
 
     /**
@@ -720,8 +823,29 @@ public final class Settings extends UiScreen
         }
     }
 
-    /** The Save confirmation dialog uses this screen as its owner. */
+    /**
+     * Reports back from the two dialogs this screen owns. consentRow is what
+     * tells them apart: set means a security row is waiting on an answer, in
+     * which case No puts the row back where it was and either answer returns
+     * here; null means the Save confirmation, which is terminal.
+     *
+     * Both branches navigate, because a dialog WITH an owner does not restore
+     * the previous screen by itself - a branch that answered nothing would
+     * leave the user staring at a dead dialog.
+     */
     public void dialogResult(boolean positive) {
+        if (consentRow != null) {
+            Row r = consentRow;
+            consentRow = null;
+            if (!positive) {
+                // Declined: back to the safe value, visibly. Nothing was
+                // persisted, so there is nothing else to undo.
+                r.choiceIdx = consentUndo;
+            }
+            m.show(this);
+            repaint();
+            return;
+        }
         m.back();
     }
 
@@ -831,6 +955,15 @@ public final class Settings extends UiScreen
         // failures are silent everywhere else (see Fallback), so this is
         // the only place they can surface at all.
         final boolean direct = "1".equals(pendingChoice("gh.direct", "0"));
+        // Same for the two security rows, and for a stronger reason than
+        // fidelity: with the guard armed a probe over a plain-http bridge
+        // would put the token on the wire itself, which is the one thing this
+        // screen must never do behind the user's back. Read the dangerous
+        // value explicitly in both cases so an absent row fails closed.
+        final boolean allowFallback =
+                "1".equals(pendingChoice("gh.fallback", "0"));
+        final boolean guardToken =
+                !"0".equals(pendingChoice("gh.tokenguard", "1"));
         // Snapshotting into finals is both a Java 1.3 requirement (an inner
         // class can only capture finals) and the reason the worker never
         // touches the rows Vector, which belongs to the event thread.
@@ -857,7 +990,7 @@ public final class Settings extends UiScreen
                     // seeding for is about to spend a GPRS round trip anyway.
                     NoksidianMIDlet.seedEntropy(token, null);
                     msg = testConnection(owner, repo, branch, token, api,
-                            direct);
+                            direct, allowFallback, guardToken);
                 } catch (Throwable t) {
                     // Belt and braces: testConnection already swallows
                     // everything, but an escaping Throwable here would kill
@@ -910,18 +1043,22 @@ public final class Settings extends UiScreen
      * and therefore cannot test unsaved fields). Returns the line the
      * verdict dialog shows - success or failure, never null. Never throws.
      *
-     * direct follows GitHub.send's rule: the direct-TLS leg first, the
-     * bridge whenever it throws. What it does not follow is Fallback, and
-     * not for want of trying - Fallback collapses the two legs into one
-     * Object and drops the direct failure on the floor, which is exactly
-     * right for a sync request and useless here, where WHICH leg answered
-     * (and why the other one did not) IS the result. Contorting it to smuggle
-     * that back out would change semantics nok.sync.GitHub depends on, so the
-     * two legs are spelled out below instead. Fallback's rule is copied, not
-     * modified: any Throwable from direct still means "try the bridge".
+     * The legs are spelled out here rather than run through Fallback, and not
+     * for want of trying - Fallback collapses them into one Object and keeps
+     * no record of which one answered, which is exactly right for a sync
+     * request and useless here, where WHICH leg answered (and why the other
+     * one did not) IS the result. What is NOT re-implemented is the policy:
+     * allowFallback and guardToken arrive from the same rows GitHub.send reads
+     * from Config, the refusal wording comes from Fallback.tokenRefusal, and
+     * "the certificate did not verify" is Fallback.interference's verdict, not
+     * a second opinion. A Test that probed a transport the app is about to
+     * refuse would be worse than no Test at all - and a Test that reached a
+     * plain-http bridge under an armed guard would have leaked the token to
+     * prove the token must not be leaked.
      */
     private static String testConnection(String owner, String repo,
-            String branch, String token, String api, boolean direct) {
+            String branch, String token, String api, boolean direct,
+            boolean allowFallback, boolean guardToken) {
         if (branch.length() == 0) {
             branch = "main";
         }
@@ -949,6 +1086,7 @@ public final class Settings extends UiScreen
         h.put("Authorization", "token " + token);
         h.put("Accept", "application/vnd.github+json");
         String directErr = null;
+        boolean intercepted = false;
         if (direct) {
             try {
                 HttpResp r = Http.requestDirect("GET", DIRECT_BASE + path,
@@ -971,7 +1109,28 @@ public final class Settings extends UiScreen
                 // the reason is kept, because telling the user why direct
                 // mode is failing is the entire point of testing it.
                 directErr = reason(t);
+                intercepted = Fallback.interference(t);
             }
+            // Both of these stop the probe exactly where a real request would
+            // stop, rather than quietly proving the bridge still works.
+            if (intercepted) {
+                return "Direct GitHub: the certificate did not verify."
+                        + " Someone may be intercepting this connection."
+                        + " The bridge was NOT tried - it would send your"
+                        + " token to whoever that is.";
+            }
+            if (!allowFallback) {
+                return "Direct GitHub failed: " + directErr
+                        + ". Bridge fallback is off, so sync stops here."
+                        + " Fix it, or allow bridge fallback in Settings.";
+            }
+        }
+        // The guard is checked before the request, not after: the probe below
+        // carries the same Authorization header every sync request does.
+        String refusal = Fallback.tokenRefusal(guardToken, api);
+        if (refusal != null) {
+            return (directErr == null) ? refusal
+                    : "Direct GitHub failed: " + directErr + ". And " + refusal;
         }
         String bridgeErr;
         try {

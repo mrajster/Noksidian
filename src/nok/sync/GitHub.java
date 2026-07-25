@@ -65,12 +65,27 @@ import nok.sys.HttpResp;
  *
  * Config "gh.direct" = "1" adds a second way out: send() then tries
  * api.github.com over the app's own TLS 1.2 client (Http.requestDirect)
- * first, and drops back to the configured bridge on any failure whatsoever.
- * The bridge is the default, is never removed, and IS the fallback - a user
- * who leaves gh.direct off (the default) sees no change at all, and a user
- * who turns it on cannot end up worse off than before. That is why every
- * request in this class goes through send(): the try/fall-back decision
- * exists once, in nok.core.Fallback, rather than once per endpoint.
+ * first. What it does NOT do any more is drop back to the bridge on any
+ * failure whatsoever. That silent rescue was an attacker's switch: the bridge
+ * carries "Authorization: token <PAT>" in the clear, so anyone able to break
+ * the encrypted leg - by dropping packets, or by answering with a
+ * certificate that does not verify - could move every request onto cleartext
+ * and read the token off the wire. Two settings now gate it, both defaulting
+ * to the safe side:
+ *
+ *   gh.fallback   "0" (default) - a failed direct attempt is an ERROR the
+ *                 user sees. "1" restores the old rescue, behind a consent
+ *                 dialog in Settings, and even then a certificate that does
+ *                 not verify still refuses to fall back.
+ *   gh.tokenguard "1" (default) - a request carrying the token is REFUSED
+ *                 rather than sent to a plain-http destination. This is what
+ *                 breaks an existing bridge-only install on upgrade, on
+ *                 purpose; the refusal text names both ways out.
+ *
+ * A user who leaves gh.direct off still takes exactly the same code path as
+ * before - one bridge request, no direct attempt - up to that guard. That is
+ * why every request in this class goes through send(): all three decisions
+ * exist once, in nok.core.Fallback, rather than once per endpoint.
  *
  * The URL split follows from that. Endpoints below build a PATH
  * ("/repos/o/r/..."); send() prefixes whichever base the chosen transport
@@ -389,6 +404,25 @@ public final class GitHub {
     }
 
     /**
+     * True when the user has explicitly allowed a failed direct attempt to be
+     * reissued over the cleartext bridge. Default off, and tested for the
+     * dangerous value rather than the safe one, so an absent, empty or
+     * hand-edited RMS value lands on strict.
+     */
+    private static boolean fallbackAllowed() {
+        return Config.get("gh.fallback", "0").equals("1");
+    }
+
+    /**
+     * True while the token guard is armed. Tested against "0" for the mirror
+     * of the reason above: this one defaults ON, so anything that is not an
+     * explicit opt-out keeps the guard.
+     */
+    private static boolean tokenGuard() {
+        return !Config.get("gh.tokenguard", "1").equals("0");
+    }
+
+    /**
      * THE seam. Every request in this class goes through here, which is what
      * makes the direct/bridge decision exist exactly once - a second copy of
      * it that forgot to fall back would be a silent way to break sync for
@@ -396,8 +430,14 @@ public final class GitHub {
      *
      * path is everything after the base ("/repos/o/r/..."), already encoded.
      * The two legs differ only in which base they prefix and which transport
-     * they use; nok.core.Fallback decides between them and owns the wide
-     * catch that guarantees a failed direct attempt still reaches the bridge.
+     * they use; nok.core.Fallback decides between them, owns the wide catch
+     * around the direct attempt, and owns both refusals (strict fallback and
+     * the token guard) so no endpoint can be added that skips them.
+     *
+     * The guard's subject is the Authorization header, so what is passed is
+     * whether THIS request actually carries one, not whether the class
+     * usually sends one. Every endpoint here does (baseHeaders), but an
+     * unauthenticated request leaks nothing and has no business being refused.
      */
     private HttpResp send(String method, String path, Hashtable headers, byte[] body)
             throws IOException {
@@ -408,7 +448,9 @@ public final class GitHub {
         final String fPath = path;
         final Hashtable fHeaders = headers;
         final byte[] fBody = body;
-        Object r = Fallback.run(directEnabled(), new Fallback.Leg() {
+        boolean secret = headers != null && headers.get("Authorization") != null;
+        Object r = Fallback.run(directEnabled(), fallbackAllowed(),
+                tokenGuard() && secret, apiBase(), new Fallback.Leg() {
             public Object run(boolean direct) throws IOException {
                 if (direct) {
                     return Http.requestDirect(fMethod, DIRECT_BASE + fPath, fHeaders, fBody);
