@@ -12,6 +12,7 @@ import javax.microedition.lcdui.Graphics;
 import javax.microedition.midlet.MIDlet;
 
 import nok.core.Base64;
+import nok.core.Entropy;
 import nok.core.Hmac;
 import nok.core.NoteIndex;
 import nok.core.Path;
@@ -137,6 +138,7 @@ public class NoksidianMIDlet extends MIDlet implements SyncListener {
         }
         started = true;
         Config.load();
+        seedEntropy(); // before anything can reach the network; needs Config loaded
         Theme.load();
         String vault = Config.get("vault", "");
         if (vault.length() > 0) {
@@ -147,6 +149,82 @@ public class NoksidianMIDlet extends MIDlet implements SyncListener {
             // else the unlock flow started by initVault() navigates on.
         } else {
             showWelcome();
+        }
+    }
+
+    /** Config key holding the persisted 32-byte RNG seed, base64. */
+    private static final String RNG_SEED = "rng.seed";
+
+    /**
+     * Seeds nok.core.Entropy from the only two things on this phone that an
+     * observer of a future TLS handshake cannot reconstruct: a seed carried over
+     * from the previous run, and the secrets the app already stores.
+     *
+     * <p>Why this method exists here and not in Entropy: nok.core must not import
+     * javax.* (CONTRACTS.md), and every value below lives in RMS behind
+     * nok.sys.Config. Entropy therefore exposes a bytes-in seam - seed(byte[]) -
+     * and this, the javax side, is what fills it. It runs from startApp() before
+     * any screen exists, so the pool is seeded long before Sync can open a
+     * connection.
+     *
+     * <p>What goes in and why:
+     * <ul>
+     * <li>rng.seed - 32 bytes written by the PREVIOUS run. This is the standard
+     * fix for the failure mode this app had (Heninger et al. 2012: embedded
+     * devices whose entire pool is boot time generate predictable keys), and it
+     * is why a phone that has run the app once is no longer starting from
+     * nothing. It is consumed and immediately REPLACED below, so a crash, a
+     * battery pull or a cloned memory card cannot make two runs draw the same
+     * premaster.</li>
+     * <li>gh.token - the 40-char GitHub personal access token. Mixing it in means
+     * reconstructing the RNG pool requires already holding the token, which is
+     * the thing an attacker who broke the RNG was trying to steal. It cannot leak
+     * back out: the pool is only ever read through HMAC-SHA256.</li>
+     * <li>crypt.dk - the remembered 64-byte vault key, when the user chose to
+     * store one. Same argument, and on an encrypted vault it is the highest-
+     * entropy secret the device holds (PBKDF2 output, not a password).</li>
+     * </ul>
+     *
+     * <p>An unconfigured first run has none of these, so it falls back to the
+     * clock-jitter stir below and whatever the user types before the first sync -
+     * which is exactly why TlsClient refuses to build a premaster when the stir
+     * harvests nothing AND nothing was ever seeded.
+     *
+     * <p>Never throws: a corrupt or missing rng.seed, or an RMS store that will
+     * not take the new one, must degrade to "less entropy" and never to "the app
+     * does not start". Every step is independently guarded for that reason.
+     */
+    private static void seedEntropy() {
+        try {
+            String stored = Config.get(RNG_SEED, "");
+            if (stored.length() > 0) {
+                try {
+                    // Base64.decode throws IllegalArgumentException on a corrupt
+                    // value; a truncated or hand-edited seed is simply skipped.
+                    Entropy.seed(Base64.decode(stored));
+                } catch (Throwable t) {
+                    // corrupt seed: no worse off than a first run
+                }
+            }
+            Entropy.seed(Utf8.encode(Config.get("gh.token", "")));
+            Entropy.seed(Utf8.encode(Config.get("crypt.dk", "")));
+            // Free per-boot variation. Weak on their own (the audit brute-forced
+            // exactly these), but they cost nothing and make two consecutive runs
+            // with an identical stored seed differ.
+            Entropy.feed(System.currentTimeMillis());
+            Entropy.feed(Runtime.getRuntime().freeMemory());
+            // ~32ms of clock jitter at startup, where nothing is waiting on it,
+            // so the seed written below carries a harvest of its own even on a
+            // phone with no token and no vault key.
+            Entropy.stir();
+            // Roll the seed forward NOW rather than at exit: destroyApp() is not
+            // called when the user quits via notifyDestroyed(), and a phone that
+            // runs out of battery never gets a shutdown hook at all. Writing it
+            // here means the only way to replay a seed is to lose the RMS write
+            // itself, and Config.set swallows that too.
+            Config.set(RNG_SEED, Base64.encode(Entropy.random(32)));
+        } catch (Throwable t) {
+            // Entropy bookkeeping never blocks startup.
         }
     }
 

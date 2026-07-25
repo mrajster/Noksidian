@@ -5,6 +5,7 @@ import javax.microedition.lcdui.Font;
 import javax.microedition.lcdui.Graphics;
 
 import nok.NoksidianMIDlet;
+import nok.core.Entropy;
 
 /**
  * Base class for every themed screen: a title bar, a content body painted by
@@ -215,6 +216,17 @@ public abstract class UiScreen extends Canvas {
      * this method does not recognize get it through onKeyOther.
      */
     protected final void keyPressed(int keyCode) {
+        // The app's one central key path, and therefore the one place where a
+        // genuinely user-driven timing source can be tapped: WHEN a key was
+        // pressed is not something an on-path observer of a later TLS handshake
+        // can reconstruct, unlike the wall clock at connect time (which an audit
+        // brute-forced in a +/-40ms window to recover the premaster secret). The
+        // key code is deliberately not fed - only the timestamp - so nothing
+        // about what was typed, least of all a password, reaches the pool.
+        // feedEvent (not feed) stages the sample and hashes once per 8 presses,
+        // so this costs an 8-byte array store on the LCDUI event thread; the
+        // pool absorbs it before the next random() either way.
+        Entropy.feedEvent(System.currentTimeMillis());
         if (keyCode == Ui.LSK) {
             onLeftSoft();
             return;

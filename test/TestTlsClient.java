@@ -543,13 +543,16 @@ public final class TestTlsClient {
                 sniOk = eq(slice(body, 5, body.length - 5), ascii(HOST));
             } else if (id == 0x000d) {
                 check(u16(body, 0) == body.length - 2, "sigalgs list length is consistent");
-                sigAlgOk = body.length == 6 && body[2] == 4 && body[3] == 1
-                        && body[4] == 2 && body[5] == 1;
+                // rsa_pkcs1_sha256 (04 01) and nothing else. rsa_pkcs1_sha1
+                // (02 01) used to follow it and was removed: SHA-1 chain
+                // signatures are forgeable with a chosen-prefix collision and
+                // the real api.github.com chain never needed them.
+                sigAlgOk = body.length == 4 && body[2] == 4 && body[3] == 1;
             }
         }
         check(p == r.length, "extension walk lands exactly on the end");
         check(sniOk, "server_name carries the host");
-        check(sigAlgOk, "signature_algorithms is rsa_pkcs1_sha256, rsa_pkcs1_sha1");
+        check(sigAlgOk, "signature_algorithms is rsa_pkcs1_sha256 only (no SHA-1)");
     }
 
     /**

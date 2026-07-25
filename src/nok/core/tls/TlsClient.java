@@ -76,6 +76,28 @@ public final class TlsClient {
     /** verify_data length for every TLS 1.2 cipher suite that does not say otherwise. */
     private static final int VERIFY_LEN = 12;
 
+    /**
+     * Millisecond tick-overs Entropy.stir() is asked to harvest before each of
+     * the two values in this handshake that must not be predictable: the 28
+     * published ClientHello.random bytes (which are a free verification oracle
+     * for anyone guessing the pool state) and the premaster itself.
+     *
+     * 64, not the old 4096, and the unit changed. The old argument was loop
+     * ITERATIONS, and a measurement of that loop on a desktop JVM (~60,000
+     * iterations per millisecond) found stir(4096) harvested nothing at all in
+     * 17 of 20 calls and stir(1024) in 18 of 20 -- so on most handshakes the
+     * "generous jitter harvest" before the ClientHello contributed a compile-
+     * time constant XOR the wall clock. Only stir(1000000) harvested every
+     * time, at ~16.45 samples. Entropy.stir now counts tick-overs, so 64 asks
+     * for four times what that reliably-harvesting call delivered, and costs
+     * ~64ms of wall clock (a tick is a millisecond) on any device, fast or
+     * slow. Twice per handshake that is ~130ms against a connection that
+     * already spends a network round trip and a 2048-bit modexp -- unmeasurable
+     * to the user, and the one thing standing between this client and a
+     * recoverable premaster if the pool ever comes up unseeded.
+     */
+    private static final int STIR_TICKS = 64;
+
     private final InputStream in;
     private final OutputStream out;
     private final String host;
@@ -83,6 +105,8 @@ public final class TlsClient {
 
     private byte[] clientRandom;
     private byte[] serverRandom;
+    /** Tick-overs the pre-ClientHello stir() managed to harvest; see sendClientKeyExchange. */
+    private int helloTicks;
     private byte[] master;
     private TlsRecord rec;
 
@@ -152,11 +176,13 @@ public final class TlsClient {
     private void sendClientHello() throws IOException {
         // Two independent additions to the pool before the only random value in this
         // handshake that an attacker sees in the clear: the wall clock (weak, but free
-        // and different every run) and a generous jitter harvest. Entropy's own comment
-        // is explicit that a single stir carries far less than its byte count in real
-        // entropy, which is why this is 4096 spins and not 32.
+        // and different every run) and a jitter harvest measured in clock tick-overs.
+        // The harvest is kept because those 28 bytes go out in the clear and let anyone
+        // who can guess the pool state CONFIRM the guess offline; the tick count is kept
+        // because a stir that harvested nothing has to be visible to the premaster step
+        // below rather than silently passing for a "generous" one.
         Entropy.feed(System.currentTimeMillis());
-        Entropy.stir(4096);
+        helloTicks = Entropy.stir(STIR_TICKS);
 
         long secs = System.currentTimeMillis() / 1000L;
         clientRandom = new byte[32];
@@ -196,12 +222,20 @@ public final class TlsClient {
      * SNI is not optional in practice: api.github.com is one name among many on a
      * shared front end and a hello without it gets either the wrong certificate or an
      * alert. signature_algorithms is what makes the server sign its certificate chain
-     * with something this client can verify - X509 checks RSA-SHA256/384/1 only, so
-     * only rsa_pkcs1_sha256 and rsa_pkcs1_sha1 are offered, sha256 first.
+     * with something this client can verify.
+     *
+     * rsa_pkcs1_sha256 (04 01) is the ONLY entry. rsa_pkcs1_sha1 (02 01) used to be
+     * offered alongside it and is gone: SHA-1 has had practical collisions since
+     * SHAttered (2017) and a chosen-prefix collision since 2020, which is exactly the
+     * primitive a forged certificate signature needs, and offering it buys nothing
+     * here. The real api.github.com chain is a sha256 leaf under sha384 intermediates,
+     * so nothing operational depended on the second entry -- it only widened what a
+     * server could talk this client into accepting. A server with nothing better than
+     * SHA-1 to sign with now gets a handshake_failure, which is the correct answer.
      */
     private byte[] extensions() throws TlsException {
         byte[] name = asciiBytes(host);
-        byte[] out2 = new byte[4 + 5 + name.length + 4 + 6];
+        byte[] out2 = new byte[4 + 5 + name.length + 4 + 4];
         int p = 0;
         out2[p++] = 0;                          // server_name = 0x0000
         out2[p++] = 0;
@@ -217,12 +251,10 @@ public final class TlsClient {
         out2[p++] = 0;                          // signature_algorithms = 0x000d
         out2[p++] = 0x0d;
         out2[p++] = 0;
-        out2[p++] = 6;
-        out2[p++] = 0;                          // list length
         out2[p++] = 4;
+        out2[p++] = 0;                          // list length
+        out2[p++] = 2;
         out2[p++] = 4;                          // sha256
-        out2[p++] = 1;                          // rsa
-        out2[p++] = 2;                          // sha1
         out2[p++] = 1;                          // rsa
         return out2;
     }
@@ -324,7 +356,22 @@ public final class TlsClient {
         // gets. Fold it in before the premaster, which is the one value in this
         // handshake that must stay secret forever.
         Entropy.feed(System.currentTimeMillis());
-        Entropy.stir(1024);
+        int kexTicks = Entropy.stir(STIR_TICKS);
+
+        // Fail closed. If neither stir observed the clock tick even once, this device's
+        // jitter source produced nothing; if seed() has also never run, the pool holds
+        // only class-load time, freeMemory() and the wall clock -- all of which an
+        // observer who timestamped the TCP SYN can brute-force, and the 28 ClientHello
+        // bytes already sent let them confirm the guess for free. A premaster drawn
+        // from that pool is a published one. An audit demonstrated exactly this
+        // recovery, so refusing here is not a hypothetical safeguard: it is the point
+        // at which the connection would otherwise hand over the token it is carrying.
+        // Reaching this on a configured phone takes a broken currentTimeMillis() AND
+        // an empty config; the honest answer to that combination is no connection.
+        if (helloTicks == 0 && kexTicks == 0 && !Entropy.isSeeded()) {
+            throw new TlsException("TLS: no usable entropy for the premaster secret"
+                    + " (no clock jitter, no seed)");
+        }
 
         byte[] preMaster = new byte[48];
         preMaster[0] = (byte) VER_HI;
