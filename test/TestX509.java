@@ -1,0 +1,909 @@
+import java.io.ByteArrayOutputStream;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.math.BigInteger;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
+
+import nok.core.tls.TlsException;
+import nok.core.tls.X509;
+
+/**
+ * Desktop tests for nok.core.tls.X509 (Java 1.3 syntax, but free to use the
+ * desktop JDK's java.security as an ORACLE, exactly as the plan prescribes).
+ *
+ * Two independent bodies of evidence, because this class is the only thing
+ * standing between the app and a forged certificate:
+ *
+ * 1. THE REAL CHAIN. test/fixtures/github-chain-{1,2,3}.der is the live
+ *    api.github.com chain and res/tls/usertrust-rsa-root.der is the pinned
+ *    root; `openssl verify` calls that chain OK, so verifyChain MUST too.
+ *    It also pins down the awkward real-world details a synthetic cert would
+ *    never reproduce: a UTF8String CN, two dNSName SANs, a 4096-bit key, and
+ *    MIXED signature algorithms (leaf sha256WithRSA, both intermediates
+ *    sha384WithRSA) - if OID dispatch is wrong, two of these assertions fail.
+ *
+ * 2. SYNTHETIC CHAINS. Real certificates can only ever prove the accept path
+ *    and the crude reject paths (bit flips, wrong issuer). They cannot prove
+ *    the check that actually stops the classic attack, because mounting that
+ *    attack needs a working signing key: an attacker who legitimately holds
+ *    ANY end-entity certificate under the pinned root signs a certificate for
+ *    api.github.com with their own key and presents [fake-leaf, their-leaf].
+ *    Every signature in that chain verifies and it does terminate at the
+ *    pinned root - only basicConstraints CA:FALSE (and keyUsage keyCertSign)
+ *    rejects it. So this file builds certificates from scratch with a hand
+ *    written DER writer, signs them with java.security.Signature, and asserts
+ *    both that the attack fails AND that the same chain with CA:TRUE succeeds
+ *    (the control that proves the rejection was the CA bit and not an
+ *    unrelated parse failure).
+ *
+ * Fixture paths are repo-relative: test.sh runs from the repo root.
+ */
+public final class TestX509 {
+
+    static int n = 0;
+
+    static void check(boolean cond, String name) {
+        if (!cond) {
+            throw new RuntimeException("FAIL: " + name);
+        }
+        n++;
+    }
+
+    // ---- fixtures ---------------------------------------------------------
+
+    static byte[] read(String path) throws Exception {
+        InputStream in = new FileInputStream(path);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int r;
+        while ((r = in.read(buf)) > 0) {
+            out.write(buf, 0, r);
+        }
+        in.close();
+        return out.toByteArray();
+    }
+
+    /** Copy of src with one bit of byte i inverted. */
+    static byte[] flip(byte[] src, int i) {
+        byte[] out = new byte[src.length];
+        System.arraycopy(src, 0, out, 0, src.length);
+        out[i] = (byte) (out[i] ^ 0x01);
+        return out;
+    }
+
+    static byte[] head(byte[] src, int len) {
+        byte[] out = new byte[len];
+        System.arraycopy(src, 0, out, 0, len);
+        return out;
+    }
+
+    /**
+     * Copy of certDer whose trailing k-byte signature has been replaced by
+     * (s + n), which is a DIFFERENT integer that is congruent to s modulo the
+     * issuer's modulus - so it raises to exactly the same value and the PKCS#1
+     * block still matches. Only the "s must be less than n" range check
+     * distinguishes it from the genuine signature. It happens to still fit in
+     * k bytes for this particular chain (checked below), which is what makes
+     * the forgery expressible at all.
+     */
+    static byte[] sigPlusModulus(byte[] certDer, byte[] modulus) {
+        int k = modulus.length;
+        byte[] sig = new byte[k];
+        System.arraycopy(certDer, certDer.length - k, sig, 0, k);
+        BigInteger t = new BigInteger(1, sig).add(new BigInteger(1, modulus));
+        if (t.bitLength() > k * 8) {
+            throw new RuntimeException("s+n does not fit in k bytes for this fixture");
+        }
+        byte[] raw = t.toByteArray();
+        byte[] out = new byte[certDer.length];
+        System.arraycopy(certDer, 0, out, 0, certDer.length);
+        int off = (raw.length > k) ? raw.length - k : 0;
+        int len = raw.length - off;
+        System.arraycopy(raw, off, out, out.length - len, len);
+        return out;
+    }
+
+    static boolean contains(String[] a, String s) {
+        if (a == null) {
+            return false;
+        }
+        for (int i = 0; i < a.length; i++) {
+            if (s.equals(a[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---- a minimal DER writer, for the synthetic certificates -------------
+
+    static byte[] concat(byte[][] parts) {
+        int n2 = 0;
+        for (int i = 0; i < parts.length; i++) {
+            n2 += parts[i].length;
+        }
+        byte[] out = new byte[n2];
+        int p = 0;
+        for (int i = 0; i < parts.length; i++) {
+            System.arraycopy(parts[i], 0, out, p, parts[i].length);
+            p += parts[i].length;
+        }
+        return out;
+    }
+
+    static byte[] tlv(int tag, byte[] c) {
+        byte[] len;
+        if (c.length < 128) {
+            len = new byte[] { (byte) c.length };
+        } else if (c.length < 256) {
+            len = new byte[] { (byte) 0x81, (byte) c.length };
+        } else {
+            len = new byte[] { (byte) 0x82, (byte) (c.length >>> 8), (byte) c.length };
+        }
+        return concat(new byte[][] { new byte[] { (byte) tag }, len, c });
+    }
+
+    static byte[] ascii(String s) {
+        byte[] out = new byte[s.length()];
+        for (int i = 0; i < s.length(); i++) {
+            out[i] = (byte) s.charAt(i);
+        }
+        return out;
+    }
+
+    static final byte[] OID_CN = { 0x55, 0x04, 0x03 };
+    static final byte[] OID_BASIC = { 0x55, 0x1d, 0x13 };
+    static final byte[] OID_KU = { 0x55, 0x1d, 0x0f };
+    static final byte[] OID_SAN = { 0x55, 0x1d, 0x11 };
+    static final byte[] OID_SHA256_RSA = {
+        0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0b };
+    static final byte[] OID_SHA384_RSA = {
+        0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0c };
+
+    /** RDNSequence carrying a single commonName; enough to be a valid Name. */
+    static byte[] dn(String cn) {
+        byte[] atv = tlv(0x30, concat(new byte[][] {
+            tlv(0x06, OID_CN), tlv(0x0c, ascii(cn)) }));
+        return tlv(0x30, tlv(0x31, atv));
+    }
+
+    static byte[] extn(byte[] oid, boolean critical, byte[] value) {
+        byte[] crit = critical ? new byte[] { 0x01, 0x01, (byte) 0xff } : new byte[0];
+        return tlv(0x30, concat(new byte[][] {
+            tlv(0x06, oid), crit, tlv(0x04, value) }));
+    }
+
+    /** DER BIT STRING holding the single keyUsage byte ku, unused bits
+     *  derived from ku's own trailing zeros so the encoding is canonical. */
+    static byte[] keyUsage(int ku) {
+        int unused = 0;
+        while (unused < 8 && ((ku >> unused) & 1) == 0) {
+            unused++;
+        }
+        return tlv(0x03, new byte[] { (byte) unused, (byte) ku });
+    }
+
+    // keyUsage bytes: bit 0 digitalSignature, bit 2 keyEncipherment,
+    // bit 5 keyCertSign, bit 6 cRLSign.
+    static final int KU_CA = 0x86;
+    static final int KU_EE = 0xa0;
+    /** keyCertSign alone, and cRLSign alone: the two neighbouring bits, so a
+     *  parser that reads the wrong one is caught. */
+    static final int KU_CERTSIGN_ONLY = 0x04;
+    static final int KU_CRLSIGN_ONLY = 0x02;
+    /** "omit the keyUsage extension entirely", which per RFC 5280 leaves the
+     *  key unconstrained - so only basicConstraints can reject such a cert. */
+    static final int KU_NONE = -1;
+
+    // makeCert's ca argument: basicConstraints cA FALSE, or cA TRUE with no
+    // pathLenConstraint, or (>= 0) cA TRUE with that pathLenConstraint.
+    static final int NOT_CA = -2;
+    static final int CA_ANY = -1;
+
+    /**
+     * Builds and signs one certificate. sigAlg/sigOid must agree ("SHA256withRSA"
+     * with the sha256WithRSAEncryption OID); X509.parse rejects a certificate
+     * whose outer and inner AlgorithmIdentifiers disagree, so both copies come
+     * from the same argument here.
+     */
+    static byte[] makeCert(String subjectCn, String sanDns, int ca, int ku,
+            PublicKey subjectKey, String issuerCn, PrivateKey issuerKey,
+            String sigAlg, byte[] sigOid, String notBefore, String notAfter)
+            throws Exception {
+        // getEncoded() on an RSA public key is already a SubjectPublicKeyInfo.
+        return makeCertRaw(subjectCn, sanDns, ca, ku, subjectKey.getEncoded(),
+                issuerCn, issuerKey, sigAlg, sigOid, notBefore, notAfter);
+    }
+
+    /** As makeCert, but with the SubjectPublicKeyInfo supplied verbatim, so a
+     *  test can hand out a key java.security would never generate. */
+    static byte[] makeCertRaw(String subjectCn, String sanDns, int ca, int ku,
+            byte[] spki, String issuerCn, PrivateKey issuerKey,
+            String sigAlg, byte[] sigOid, String notBefore, String notAfter)
+            throws Exception {
+        byte[] algId = tlv(0x30, concat(new byte[][] {
+            tlv(0x06, sigOid), new byte[] { 0x05, 0x00 } }));
+        // 13 characters is a UTCTime, 15 a GeneralizedTime; both appear in
+        // real certificates and X509 must read either.
+        byte[] validity = tlv(0x30, concat(new byte[][] {
+            tlv(notBefore.length() == 15 ? 0x18 : 0x17, ascii(notBefore)),
+            tlv(notAfter.length() == 15 ? 0x18 : 0x17, ascii(notAfter)) }));
+        byte[] bcVal;
+        if (ca == NOT_CA) {
+            bcVal = tlv(0x30, new byte[0]);
+        } else if (ca == CA_ANY) {
+            bcVal = tlv(0x30, new byte[] { 0x01, 0x01, (byte) 0xff });
+        } else {
+            bcVal = tlv(0x30, new byte[] {
+                0x01, 0x01, (byte) 0xff, 0x02, 0x01, (byte) ca });
+        }
+        byte[] bc = extn(OID_BASIC, true, bcVal);
+        byte[] kuExt = (ku == KU_NONE) ? new byte[0] : extn(OID_KU, true, keyUsage(ku));
+        byte[] san = (sanDns == null) ? new byte[0]
+                : extn(OID_SAN, false, tlv(0x30, tlv(0x82, ascii(sanDns))));
+        byte[] exts = tlv(0xa3, tlv(0x30, concat(new byte[][] { bc, kuExt, san })));
+
+        byte[] tbs = tlv(0x30, concat(new byte[][] {
+            tlv(0xa0, new byte[] { 0x02, 0x01, 0x02 }),
+            new byte[] { 0x02, 0x01, 0x2a },
+            algId,
+            dn(issuerCn),
+            validity,
+            dn(subjectCn),
+            spki,
+            exts }));
+
+        Signature sig = Signature.getInstance(sigAlg);
+        sig.initSign(issuerKey);
+        sig.update(tbs);
+        byte[] s = sig.sign();
+        return tlv(0x30, concat(new byte[][] {
+            tbs, algId, tlv(0x03, concat(new byte[][] { new byte[] { 0 }, s })) }));
+    }
+
+    // ---- times ------------------------------------------------------------
+
+    // 2026-07-25T00:00:00Z: inside the captured leaf's window (2026-06-12 ..
+    // 2026-09-09) and inside every synthetic certificate built below.
+    static final long NOW = 1784937600000L;
+    // The captured leaf's exact notBefore/notAfter, straight from openssl.
+    static final long LEAF_NB = 1781222400000L;
+    static final long LEAF_NA = 1788998399000L;
+
+    public static void main(String[] args) throws Exception {
+        byte[] leafDer = read("test/fixtures/github-chain-1.der");
+        byte[] ca1Der = read("test/fixtures/github-chain-2.der");
+        byte[] ca2Der = read("test/fixtures/github-chain-3.der");
+        byte[] rootDer = read("res/tls/usertrust-rsa-root.der");
+
+        realChain(leafDer, ca1Der, ca2Der, rootDer);
+        hostMatching(leafDer);
+        malformed(leafDer);
+        synthetic();
+
+        System.out.println("ALL PASS " + n);
+    }
+
+    // ---- 1. the captured GitHub chain -------------------------------------
+
+    static void realChain(byte[] leafDer, byte[] ca1Der, byte[] ca2Der, byte[] rootDer)
+            throws Exception {
+        X509 leaf = X509.parse(leafDer);
+        X509 ca1 = X509.parse(ca1Der);
+        X509 ca2 = X509.parse(ca2Der);
+        X509 root = X509.parse(rootDer);
+
+        check("*.github.com".equals(leaf.subjectCN), "leaf CN");
+        check(leaf.sanDns != null && leaf.sanDns.length == 2, "leaf SAN count");
+        check(contains(leaf.sanDns, "*.github.com"), "leaf SAN wildcard");
+        check(contains(leaf.sanDns, "github.com"), "leaf SAN apex");
+        check(leaf.notBefore < leaf.notAfter, "leaf notBefore < notAfter");
+        check(leaf.notBefore == LEAF_NB, "leaf notBefore epoch");
+        check(leaf.notAfter == LEAF_NA, "leaf notAfter epoch");
+        check(leaf.modulus.length == 512, "leaf modulus 4096-bit");
+        check(leaf.pubExp.length == 3 && leaf.pubExp[0] == 1
+                && leaf.pubExp[1] == 0 && leaf.pubExp[2] == 1, "leaf exponent 65537");
+        check(!leaf.isCa, "leaf is not a CA");
+        check(ca1.isCa && ca2.isCa && root.isCa, "issuers are CAs");
+        check(ca1.keyCertSign && ca2.keyCertSign && root.keyCertSign, "issuers may sign certs");
+        check(ca1.pathLen == 0, "ca1 pathLen 0");
+        check(leaf.tbs.length > 0 && leaf.signature.length == 384, "leaf sig is 3072-bit");
+        check(ca2.notAfter > NOW, "root R46 still valid");
+
+        // Signature verification, all three OIDs the chain actually uses.
+        check(leaf.verifiedBy(ca1), "leaf verifiedBy ca1 (sha256)");
+        check(ca1.verifiedBy(ca2), "ca1 verifiedBy ca2 (sha384)");
+        check(ca2.verifiedBy(root), "ca2 verifiedBy pinned root (sha384)");
+
+        // Negatives that matter.
+        check(!X509.parse(flip(leafDer, leafDer.length - 5)).verifiedBy(ca1),
+                "flipped signature rejected");
+        // Byte 400 is inside the leaf's RSA modulus, i.e. inside
+        // tbsCertificate, so flipping it changes the hashed bytes without
+        // disturbing any DER length.
+        check(!X509.parse(flip(leafDer, 400)).verifiedBy(ca1), "flipped tbs rejected");
+        check(!X509.parse(sigPlusModulus(leafDer, ca1.modulus)).verifiedBy(ca1),
+                "signature >= modulus rejected");
+        check(!leaf.verifiedBy(root), "leaf against wrong issuer rejected");
+        check(!leaf.verifiedBy(ca2), "leaf against wrong issuer 2 rejected");
+        check(!ca1.verifiedBy(leaf), "issuer/subject swapped rejected");
+
+        byte[][] chain = new byte[][] { leafDer, ca1Der, ca2Der };
+        check(X509.verifyChain(chain, rootDer, "api.github.com", NOW), "real chain verifies");
+        check(!X509.clockSkipped, "clock not skipped when now > 0");
+        check(X509.verifyChain(chain, rootDer, "github.com", NOW), "apex host via 2nd SAN");
+        check(X509.verifyChain(new byte[][] { leafDer, ca1Der, ca2Der, rootDer },
+                rootDer, "api.github.com", NOW), "chain that includes the root itself");
+
+        check(!X509.verifyChain(chain, ca1Der, "api.github.com", NOW), "wrong pinned root");
+        check(!X509.verifyChain(chain, rootDer, "evil.com", NOW), "wrong host");
+        check(!X509.verifyChain(new byte[][] { leafDer, ca2Der }, rootDer,
+                "api.github.com", NOW), "dropped middle cert");
+        check(!X509.verifyChain(new byte[][] { leafDer }, rootDer,
+                "api.github.com", NOW), "leaf alone");
+        check(!X509.verifyChain(chain, rootDer, "api.github.com", LEAF_NB - 1000L),
+                "now before notBefore");
+        check(!X509.verifyChain(chain, rootDer, "api.github.com", LEAF_NA + 1000L),
+                "now after notAfter");
+        check(X509.verifyChain(chain, rootDer, "api.github.com", LEAF_NB), "now == notBefore");
+        check(X509.verifyChain(chain, rootDer, "api.github.com", LEAF_NA), "now == notAfter");
+        check(!X509.verifyChain(null, rootDer, "api.github.com", NOW), "null chain");
+        check(!X509.verifyChain(new byte[0][], rootDer, "api.github.com", NOW), "empty chain");
+        check(!X509.verifyChain(chain, null, "api.github.com", NOW), "null root");
+
+        byte[][] tooLong = new byte[11][];
+        for (int i = 0; i < tooLong.length; i++) {
+            tooLong[i] = leafDer;
+        }
+        check(!X509.verifyChain(tooLong, rootDer, "api.github.com", NOW), "chain length cap");
+
+        // Unset device clock: dates skipped, signatures never skipped.
+        check(X509.verifyChain(chain, rootDer, "api.github.com", 0L), "now == 0 skips dates");
+        check(X509.clockSkipped, "clockSkipped flag set");
+        check(X509.verifyChain(chain, rootDer, "api.github.com", -1L), "now < 0 skips dates");
+        byte[][] badSig = new byte[][] { flip(leafDer, leafDer.length - 5), ca1Der, ca2Der };
+        check(!X509.verifyChain(badSig, rootDer, "api.github.com", 0L),
+                "now == 0 still checks signatures");
+        byte[][] badTbs = new byte[][] { flip(leafDer, 400), ca1Der, ca2Der };
+        check(!X509.verifyChain(badTbs, rootDer, "api.github.com", 0L),
+                "now == 0 still checks tbs");
+        // Byte 600 is inside the pinned root's own modulus: a root whose KEY
+        // has been altered must stop trusting the chain. (Altering the root's
+        // self-signature instead would prove nothing - nothing here ever
+        // verifies a trust anchor's own signature.)
+        check(!X509.verifyChain(chain, flip(rootDer, 600),
+                "api.github.com", NOW), "pinned root with a tampered key");
+    }
+
+    // ---- 2. hostname matching --------------------------------------------
+
+    static void hostMatching(byte[] leafDer) throws Exception {
+        X509 leaf = X509.parse(leafDer);
+        check(X509.hostMatches("api.github.com", leaf), "wildcard matches one label");
+        check(X509.hostMatches("API.GITHUB.COM", leaf), "match is case-insensitive");
+        check(X509.hostMatches("github.com", leaf), "apex matches the second SAN");
+        check(!X509.hostMatches("a.b.github.com", leaf), "wildcard spans only one label");
+        check(!X509.hostMatches("evil.com", leaf), "unrelated host");
+        check(!X509.hostMatches("github.com.evil.com", leaf), "suffix-splice host");
+        check(!X509.hostMatches("notgithub.com", leaf), "substring host");
+        check(!X509.hostMatches("", leaf), "empty host");
+        check(!X509.hostMatches(null, leaf), "null host");
+        check(!X509.hostMatches("api.github.com", null), "null cert");
+        check(X509.hostMatches("api.github.com.", leaf), "trailing dot tolerated");
+    }
+
+    // ---- 3. malformed input ----------------------------------------------
+
+    static void malformed(byte[] leafDer) {
+        checkThrows(new byte[] { 1, 2, 3, 4, 5 }, "garbage is not a SEQUENCE");
+        // RFC 5280 4.1.1.2: the outer signatureAlgorithm must repeat the one
+        // inside (and signed by) tbsCertificate. Rewriting only the outer copy
+        // from sha256 to sha384 must be rejected outright, not quietly
+        // verified with whichever of the two the parser happened to keep.
+        checkThrows(patchOuterAlg(leafDer), "outer/inner sigAlg mismatch");
+        // The signatureValue BIT STRING's unused-bit count sits 385 bytes from
+        // the end of this certificate. A nonzero count would mean the
+        // signature is not a whole number of bytes, so the value must be
+        // rejected rather than sliced as if the count were 0.
+        byte[] padded = new byte[leafDer.length];
+        System.arraycopy(leafDer, 0, padded, 0, leafDer.length);
+        padded[padded.length - 385] = 0x03;
+        checkThrows(padded, "nonzero BIT STRING unused-bit count");
+        checkThrows(head(leafDer, 100), "truncated certificate");
+        checkThrows(head(leafDer, 3), "truncated header");
+        checkThrows(new byte[0], "empty input");
+        checkThrows(null, "null input");
+        // Length byte says 0x82 (two more length bytes) but only one follows.
+        checkThrows(new byte[] { 0x30, (byte) 0x82, 0x01 }, "truncated long-form length");
+    }
+
+    /** Copy of cert with the LAST sha256WithRSAEncryption OID (the outer
+     *  signatureAlgorithm, which follows tbsCertificate) turned into
+     *  sha384WithRSAEncryption; tbsCertificate's own copy is left alone. */
+    static byte[] patchOuterAlg(byte[] cert) {
+        byte[] oid = { 0x06, 0x09, 0x2a, (byte) 0x86, 0x48, (byte) 0x86,
+                       (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0b };
+        for (int i = cert.length - oid.length; i >= 0; i--) {
+            boolean hit = true;
+            for (int j = 0; j < oid.length; j++) {
+                if (cert[i + j] != oid[j]) {
+                    hit = false;
+                    break;
+                }
+            }
+            if (hit) {
+                byte[] out = new byte[cert.length];
+                System.arraycopy(cert, 0, out, 0, cert.length);
+                out[i + oid.length - 1] = 0x0c;
+                return out;
+            }
+        }
+        throw new RuntimeException("patchOuterAlg: OID not found");
+    }
+
+    static void checkThrows(byte[] der, String name) {
+        try {
+            X509.parse(der);
+        } catch (TlsException e) {
+            n++;
+            return;
+        } catch (Throwable t) {
+            throw new RuntimeException("FAIL: " + name + " threw " + t);
+        }
+        throw new RuntimeException("FAIL: " + name + " did not throw");
+    }
+
+    // ---- 4. synthetic chains: the basicConstraints attack ------------------
+
+    static void synthetic() throws Exception {
+        KeyPairGenerator g = KeyPairGenerator.getInstance("RSA");
+        g.initialize(2048);
+        KeyPair rootKp = g.generateKeyPair();
+        KeyPair midKp = g.generateKeyPair();
+        KeyPair eeKp = g.generateKeyPair();
+
+        String nb = "260101000000Z";
+        String na = "270101000000Z";
+
+        byte[] synthRoot = makeCert("Synth Root", null, CA_ANY, KU_CA,
+                rootKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        byte[] synthLeaf = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+
+        check(X509.verifyChain(new byte[][] { synthLeaf }, synthRoot, "api.github.com", NOW),
+                "synthetic leaf under synthetic root");
+        check(!X509.verifyChain(new byte[][] { synthLeaf }, synthRoot, "evil.com", NOW),
+                "synthetic leaf, wrong host");
+
+        // The attack: a legitimately-issued END-ENTITY certificate (CA:FALSE)
+        // is used to sign a certificate for someone else's name. Every
+        // signature below verifies and the chain does reach the pinned root.
+        byte[] attacker = makeCert("attacker.example", "attacker.example", NOT_CA, KU_EE,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        byte[] forged = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "attacker.example", midKp.getPrivate(),
+                "SHA384withRSA", OID_SHA384_RSA, nb, na);
+
+        X509 att = X509.parse(attacker);
+        check(X509.parse(forged).verifiedBy(att), "forged leaf really is signed by attacker");
+        check(att.verifiedBy(X509.parse(synthRoot)), "attacker cert really chains to root");
+        check(!X509.verifyChain(new byte[][] { forged, attacker }, synthRoot,
+                "api.github.com", NOW), "CA:FALSE cert rejected as an issuer");
+
+        // The same attack with the keyUsage extension omitted altogether. An
+        // absent keyUsage constrains nothing, so this chain is stopped by
+        // basicConstraints and by nothing else - without the CA:TRUE check it
+        // would be accepted.
+        byte[] attackerNoKu = makeCert("attacker.example", "attacker.example", NOT_CA, KU_NONE,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(X509.parse(attackerNoKu).keyCertSign, "absent keyUsage does not constrain");
+        check(!X509.parse(attackerNoKu).isCa, "absent CA:TRUE parsed as not a CA");
+        check(!X509.verifyChain(new byte[][] { forged, attackerNoKu }, synthRoot,
+                "api.github.com", NOW), "CA:FALSE rejected even with no keyUsage");
+
+        // Control: the identical chain with CA:TRUE + keyCertSign is accepted,
+        // which proves the rejections above were the CA bit and the keyUsage
+        // bit, not a parse failure or the SHA-384 dispatch.
+        byte[] realCa = makeCert("attacker.example", null, CA_ANY, KU_CA,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(X509.verifyChain(new byte[][] { forged, realCa }, synthRoot,
+                "api.github.com", NOW), "same chain with CA:TRUE is accepted");
+
+        // CA:TRUE but keyUsage without keyCertSign: still not a valid issuer.
+        byte[] noCertSign = makeCert("attacker.example", null, CA_ANY, KU_EE,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(!X509.verifyChain(new byte[][] { forged, noCertSign }, synthRoot,
+                "api.github.com", NOW), "issuer without keyCertSign rejected");
+
+        // keyCertSign (bit 5) and cRLSign (bit 6) are adjacent; reading the
+        // wrong one would let a CRL-signing-only key issue certificates.
+        byte[] certSignOnly = makeCert("attacker.example", null, CA_ANY, KU_CERTSIGN_ONLY,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(X509.verifyChain(new byte[][] { forged, certSignOnly }, synthRoot,
+                "api.github.com", NOW), "keyCertSign alone is enough to issue");
+        byte[] crlSignOnly = makeCert("attacker.example", null, CA_ANY, KU_CRLSIGN_ONLY,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(!X509.verifyChain(new byte[][] { forged, crlSignOnly }, synthRoot,
+                "api.github.com", NOW), "cRLSign alone cannot issue");
+
+        // SAN precedence. Once a dNSName SAN exists the CN must be ignored
+        // entirely, and the CN is only consulted when there is no SAN at all.
+        byte[] cnOnly = makeCert("api.github.com", null, NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(X509.hostMatches("api.github.com", X509.parse(cnOnly)),
+                "CN is used when there is no SAN");
+        byte[] cnLies = makeCert("api.github.com", "other.example", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(!X509.hostMatches("api.github.com", X509.parse(cnLies)),
+                "CN ignored once a SAN is present");
+        check(X509.hostMatches("other.example", X509.parse(cnLies)), "SAN honoured");
+        check(!X509.verifyChain(new byte[][] { cnLies }, synthRoot,
+                "api.github.com", NOW), "chain rejected on the CN-vs-SAN rule");
+
+        // A certificate that CLAIMS sha384WithRSA but whose signature is
+        // actually SHA-256 must not verify: the digest and the DigestInfo
+        // prefix both come from the OID, so the encoded block cannot match.
+        byte[] lying = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA384_RSA, nb, na);
+        check(!X509.parse(lying).verifiedBy(X509.parse(synthRoot)),
+                "sha256 signature labelled sha384 rejected");
+
+        // A genuinely valid sha512WithRSAEncryption signature. The suite is
+        // sha1/sha256/sha384 only, and an algorithm this code cannot compute
+        // must be refused, never treated as some other algorithm.
+        byte[] sha512Oid = {
+            0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0d };
+        byte[] unsupported = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA512withRSA", sha512Oid, nb, na);
+        check(!X509.parse(unsupported).verifiedBy(X509.parse(synthRoot)),
+                "unsupported signature algorithm rejected");
+
+        // Time encodings. UTCTime's two-digit year pivots at 50 (RFC 5280),
+        // and GeneralizedTime carries the century itself. 2100 is the century
+        // year that is NOT a leap year, so a day count that forgets the /100
+        // rule lands a day out here and nowhere else in this file.
+        byte[] oldCert = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, "991231235959Z", "21000301000000Z");
+        X509 oc = X509.parse(oldCert);
+        check(oc.notBefore == 946684799000L, "UTCTime year 99 is 1999");
+        check(oc.notAfter == 4107542400000L, "GeneralizedTime 2100-03-01");
+
+        pathLen(rootKp, midKp, eeKp, synthRoot, nb, na);
+        depthCap(rootKp, midKp, eeKp, synthRoot, nb, na);
+        lowExponentForgery(eeKp, nb, na);
+        unitExponentForgery(rootKp, eeKp, synthRoot, nb, na);
+        signatureMalleability(rootKp, eeKp, nb, na);
+        badKeys(rootKp, nb, na);
+    }
+
+    /**
+     * The degenerate case of the same attack: a CA certificate whose public
+     * exponent is 1. Raising anything to the power 1 is the identity, so the
+     * "signature" IS the encoded block - an attacker publishes such a key,
+     * writes out the PKCS#1 block for whatever tbsCertificate they like, and
+     * every check that only compares block to block agrees with them. No
+     * private key and no computation are involved, so refusing e < 3 is the
+     * only defence. The CA certificate below is otherwise entirely
+     * legitimate: correctly signed by the pinned root, CA:TRUE, keyCertSign.
+     */
+    static void unitExponentForgery(KeyPair rootKp, KeyPair eeKp, byte[] synthRoot,
+            String nb, String na) throws Exception {
+        BigInteger n2 = ((java.security.interfaces.RSAPublicKey) rootKp.getPublic())
+                .getModulus();
+        byte[] weakSpki = rsaSpki(n2, BigInteger.ONE);
+        byte[] caE1 = makeCertRaw("Weak CA", null, CA_ANY, KU_CA, weakSpki,
+                "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        X509 ca = X509.parse(caE1);
+        check(ca.pubExp.length == 1 && ca.pubExp[0] == 1, "e = 1 key parsed");
+        check(ca.isCa && ca.keyCertSign, "e = 1 CA is otherwise a valid issuer");
+
+        byte[] victim = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Weak CA", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        int k = ca.modulus.length;
+        byte[] forged = spliceSignature(victim, k,
+                pkcs1Sha256Block(X509.parse(victim).tbs, k));
+        check(!X509.parse(forged).verifiedBy(ca), "e = 1 forgery rejected");
+        check(!X509.verifyChain(new byte[][] { forged, caE1 }, synthRoot,
+                "api.github.com", NOW), "e = 1 forged chain rejected");
+    }
+
+    static final byte[] OID_RSA_ENC = {
+        0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x01 };
+    /** id-ecPublicKey, i.e. a key this client cannot use at all. */
+    static final byte[] OID_EC_KEY = {
+        0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x02, 0x01 };
+
+    /** SubjectPublicKeyInfo for a bare RSA (n, e) pair. toByteArray() is two's
+     *  complement, i.e. exactly DER INTEGER form, leading 0x00 pad included
+     *  when the top bit is set. */
+    static byte[] rsaSpki(BigInteger n2, BigInteger e) {
+        return spkiRaw(OID_RSA_ENC, n2.toByteArray(), e.toByteArray());
+    }
+
+    /** SubjectPublicKeyInfo built from raw INTEGER contents, so a test can
+     *  express key material DER would normally forbid. */
+    static byte[] spkiRaw(byte[] algOid, byte[] nInt, byte[] eInt) {
+        byte[] algId = tlv(0x30, concat(new byte[][] {
+            tlv(0x06, algOid), new byte[] { 0x05, 0x00 } }));
+        byte[] key = tlv(0x30, concat(new byte[][] {
+            tlv(0x02, nInt), tlv(0x02, eInt) }));
+        return tlv(0x30, concat(new byte[][] {
+            algId, tlv(0x03, concat(new byte[][] { new byte[] { 0 }, key })) }));
+    }
+
+    /** Certificates whose SubjectPublicKeyInfo is unusable must be rejected at
+     *  parse time, not carried around as a key that silently fails every
+     *  verification later for no stated reason. */
+    static void badKeys(KeyPair rootKp, String nb, String na) throws Exception {
+        byte[] e = { 0x01, 0x00, 0x01 };
+        byte[] big = new byte[257];
+        big[1] = 0x01;
+        checkThrows(makeCertRaw("Bad", null, NOT_CA, KU_EE,
+                spkiRaw(OID_EC_KEY, big, e), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na), "non-RSA public key");
+        byte[] tiny = new byte[32];
+        tiny[0] = 0x11;
+        checkThrows(makeCertRaw("Bad", null, NOT_CA, KU_EE,
+                spkiRaw(OID_RSA_ENC, tiny, e), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na), "modulus far too small");
+        // Top bit set with no 0x00 pad: a NEGATIVE DER INTEGER, which cannot
+        // be a modulus. Read as unsigned it would look like a fine 2048-bit
+        // key, so this has to be caught explicitly.
+        byte[] negative = new byte[256];
+        negative[0] = (byte) 0x80;
+        negative[255] = 0x11;
+        checkThrows(makeCertRaw("Bad", null, NOT_CA, KU_EE,
+                spkiRaw(OID_RSA_ENC, negative, e), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na), "negative modulus");
+    }
+
+    /** The k-byte PKCS#1 v1.5 block a SHA-256 signature over tbs must decrypt
+     *  to: 00 01 FF..FF 00 DigestInfo hash. */
+    static byte[] pkcs1Sha256Block(byte[] tbs, int k) throws Exception {
+        byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(tbs);
+        byte[] prefix = {
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, (byte) 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20 };
+        byte[] em = new byte[k];
+        em[1] = 0x01;
+        int psEnd = k - prefix.length - hash.length - 1;
+        for (int i = 2; i < psEnd; i++) {
+            em[i] = (byte) 0xff;
+        }
+        System.arraycopy(prefix, 0, em, psEnd + 1, prefix.length);
+        System.arraycopy(hash, 0, em, psEnd + 1 + prefix.length, hash.length);
+        return em;
+    }
+
+    /**
+     * Bleichenbacher's 2006 forgery, the reason verifiedBy must rebuild the
+     * whole encoded block instead of picking the hash out of the RSA result.
+     *
+     * With e = 3 an attacker who signs NOTHING can produce a value whose cube
+     * merely BEGINS "00 01 FF FF FF FF FF FF FF FF 00 <DigestInfo> <hash>" and
+     * then trails off into whatever the rounding of the cube root leaves
+     * behind. A verifier that decrypts, walks forward past the padding, parses
+     * the DigestInfo and compares just the hash it finds there accepts this
+     * and is completely broken; one that reconstructs all k bytes and compares
+     * cannot, because the real block's padding runs all the way to the
+     * DigestInfo and leaves no room for the garbage tail.
+     *
+     * No private key is used anywhere below - that is the whole point.
+     */
+    static void lowExponentForgery(KeyPair eeKp, String nb, String na) throws Exception {
+        KeyPairGenerator g = KeyPairGenerator.getInstance("RSA");
+        g.initialize(new java.security.spec.RSAKeyGenParameterSpec(
+                2048, BigInteger.valueOf(3)));
+        KeyPair e3 = g.generateKeyPair();
+
+        // The certificate whose public key (e = 3) the forgery targets.
+        byte[] caE3 = makeCert("Weak CA", null, CA_ANY, KU_CA,
+                e3.getPublic(), "Weak CA", e3.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        X509 ca = X509.parse(caE3);
+        check(ca.pubExp.length == 1 && ca.pubExp[0] == 3, "e = 3 key parsed");
+
+        // A genuinely signed victim certificate: the control that proves e = 3
+        // keys verify normally, so the rejection below is about the forgery.
+        byte[] victim = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Weak CA", e3.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(X509.parse(victim).verifiedBy(ca), "e = 3 signature verifies normally");
+
+        int k = ca.modulus.length;
+        byte[] tbs = X509.parse(victim).tbs;
+        byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(tbs);
+        byte[] prefix = {
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, (byte) 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20 };
+        // 00 01 then the MINIMUM eight 0xFF bytes, 00, DigestInfo, hash - and
+        // then nothing, leaving the rest of the block free for garbage.
+        ByteArrayOutputStream d = new ByteArrayOutputStream();
+        d.write(0x00);
+        d.write(0x01);
+        for (int i = 0; i < 8; i++) {
+            d.write(0xff);
+        }
+        d.write(0x00);
+        d.write(prefix, 0, prefix.length);
+        d.write(hash, 0, hash.length);
+        byte[] head = d.toByteArray();
+
+        int garbage = (k - head.length) * 8;
+        BigInteger target = new BigInteger(1, head).shiftLeft(garbage);
+        BigInteger s = ceilCbrt(target);
+        byte[] cube = toFixed(s.pow(3), k);
+        // Sanity: the cube really does start with the block a forward-parsing
+        // verifier would accept, or this test is not testing the attack.
+        boolean looksValid = true;
+        for (int i = 0; i < head.length; i++) {
+            if (cube[i] != head[i]) {
+                looksValid = false;
+            }
+        }
+        check(looksValid, "forged cube really carries a well-formed PKCS#1 prefix");
+        byte[] forgedCert = spliceSignature(victim, k, toFixed(s, k));
+        check(!X509.parse(forgedCert).verifiedBy(ca),
+                "Bleichenbacher e=3 forgery rejected");
+    }
+
+    /** Smallest x with x^3 >= n, by bisection - no floating point anywhere
+     *  near a 2048-bit value. */
+    static BigInteger ceilCbrt(BigInteger n) {
+        BigInteger lo = BigInteger.ZERO;
+        BigInteger hi = BigInteger.ONE.shiftLeft(n.bitLength() / 3 + 2);
+        while (lo.compareTo(hi) < 0) {
+            BigInteger mid = lo.add(hi).shiftRight(1);
+            if (mid.pow(3).compareTo(n) < 0) {
+                lo = mid.add(BigInteger.ONE);
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /** v as exactly len big-endian bytes, left-zero-padded. */
+    static byte[] toFixed(BigInteger v, int len) {
+        byte[] raw = v.toByteArray();
+        byte[] out = new byte[len];
+        int off = (raw.length > len) ? raw.length - len : 0;
+        int n2 = raw.length - off;
+        System.arraycopy(raw, off, out, len - n2, n2);
+        return out;
+    }
+
+    /**
+     * Rebuilds a certificate with a different signatureValue. Relies on the
+     * shape makeCert emits for a 2048-bit signer: a 4-byte outer SEQUENCE
+     * header and a trailing BIT STRING of 03 82 01 01 00 + 256 bytes, both
+     * asserted here so a change in makeCert cannot silently produce a test
+     * that splices into the wrong place.
+     */
+    static byte[] spliceSignature(byte[] cert, int oldSigLen, byte[] newSig) {
+        check(cert[0] == 0x30 && (cert[1] & 0xff) == 0x82, "cert has a 4-byte header");
+        int bs = cert.length - (oldSigLen + 5);
+        check(cert[bs] == 0x03 && cert[bs + 4] == 0x00, "signature BIT STRING located");
+        byte[] inner = new byte[bs - 4];
+        System.arraycopy(cert, 4, inner, 0, inner.length);
+        return tlv(0x30, concat(new byte[][] {
+            inner, tlv(0x03, concat(new byte[][] { new byte[] { 0 }, newSig })) }));
+    }
+
+    /**
+     * The RSA signature must be exactly k octets (RFC 8017 8.2.2). Prefixing a
+     * harmless-looking 0x00 yields a DIFFERENT byte string that denotes the
+     * SAME integer, so without the length check a signature could be reissued
+     * in an unbounded number of forms - and any protocol that hashed or
+     * deduplicated certificates by these bytes would disagree with the
+     * verifier about what it just accepted.
+     */
+    static void signatureMalleability(KeyPair rootKp, KeyPair eeKp, String nb, String na)
+            throws Exception {
+        byte[] root = makeCert("Synth Root", null, CA_ANY, KU_CA,
+                rootKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        byte[] leaf = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        X509 ca = X509.parse(root);
+        check(X509.parse(leaf).verifiedBy(ca), "control: leaf verifies");
+
+        int k = ca.modulus.length;
+        byte[] sig = new byte[k];
+        System.arraycopy(leaf, leaf.length - k, sig, 0, k);
+        byte[] padded = new byte[k + 1];
+        System.arraycopy(sig, 0, padded, 1, k);
+        check(!X509.parse(spliceSignature(leaf, k, padded)).verifiedBy(ca),
+                "zero-padded signature rejected");
+    }
+
+    /**
+     * pathLenConstraint: a CA that says 0 may not have another CA beneath it.
+     * The two chains below differ only in that field, so the rejection cannot
+     * be coming from anywhere else.
+     */
+    static void pathLen(KeyPair rootKp, KeyPair midKp, KeyPair eeKp,
+            byte[] synthRoot, String nb, String na) throws Exception {
+        byte[] leaf = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth CA", midKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        byte[] caMid = makeCert("Synth CA", null, CA_ANY, KU_CA,
+                midKp.getPublic(), "Synth CA", midKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        byte[] caUnlimited = makeCert("Synth CA", null, CA_ANY, KU_CA,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        byte[] caPath0 = makeCert("Synth CA", null, 0, KU_CA,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+
+        check(X509.parse(caPath0).pathLen == 0, "pathLenConstraint 0 parsed");
+        check(X509.parse(caUnlimited).pathLen == -1, "absent pathLenConstraint");
+        check(X509.verifyChain(new byte[][] { leaf, caPath0 }, synthRoot,
+                "api.github.com", NOW), "pathLen 0 allows a leaf directly below");
+        check(X509.verifyChain(new byte[][] { leaf, caMid, caUnlimited }, synthRoot,
+                "api.github.com", NOW), "no pathLen allows an intermediate below");
+        check(!X509.verifyChain(new byte[][] { leaf, caMid, caPath0 }, synthRoot,
+                "api.github.com", NOW), "pathLen 0 forbids an intermediate below");
+    }
+
+    /**
+     * MAX_CHAIN is a denial-of-service bound, so proving it needs a chain that
+     * is valid in every other respect - otherwise the rejection could come
+     * from anywhere. Every intermediate here carries the same key and is
+     * signed by that same key, so each link genuinely verifies; only the count
+     * changes between the two assertions.
+     */
+    static void depthCap(KeyPair rootKp, KeyPair midKp, KeyPair eeKp,
+            byte[] synthRoot, String nb, String na) throws Exception {
+        byte[] leaf = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Synth CA", midKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        // Signed by the pinned root's key; used as the topmost presented cert.
+        byte[] caTop = makeCert("Synth CA", null, CA_ANY, KU_CA,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        // Self-consistent filler: same subject, same key, signed by that key.
+        byte[] caMid = makeCert("Synth CA", null, CA_ANY, KU_CA,
+                midKp.getPublic(), "Synth CA", midKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+
+        byte[][] ten = new byte[10][];
+        ten[0] = leaf;
+        for (int i = 1; i < 9; i++) {
+            ten[i] = caMid;
+        }
+        ten[9] = caTop;
+        check(X509.verifyChain(ten, synthRoot, "api.github.com", NOW),
+                "10-deep chain is accepted");
+
+        byte[][] eleven = new byte[11][];
+        eleven[0] = leaf;
+        for (int i = 1; i < 10; i++) {
+            eleven[i] = caMid;
+        }
+        eleven[10] = caTop;
+        check(!X509.verifyChain(eleven, synthRoot, "api.github.com", NOW),
+                "11-deep chain hits MAX_CHAIN");
+    }
+}
