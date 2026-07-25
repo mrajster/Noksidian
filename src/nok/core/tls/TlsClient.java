@@ -77,10 +77,8 @@ public final class TlsClient {
     private static final int VERIFY_LEN = 12;
 
     /**
-     * Millisecond tick-overs Entropy.stir() is asked to harvest before each of
-     * the two values in this handshake that must not be predictable: the 28
-     * published ClientHello.random bytes (which are a free verification oracle
-     * for anyone guessing the pool state) and the premaster itself.
+     * Millisecond tick-overs each Entropy.stir() on the handshake path is asked
+     * to harvest.
      *
      * 64, not the old 4096, and the unit changed. The old argument was loop
      * ITERATIONS, and a measurement of that loop on a desktop JVM (~60,000
@@ -105,8 +103,14 @@ public final class TlsClient {
 
     private byte[] clientRandom;
     private byte[] serverRandom;
-    /** Tick-overs the pre-ClientHello stir() managed to harvest; see sendClientKeyExchange. */
-    private int helloTicks;
+    /**
+     * Set once sendClientHello's entropy gate has passed. Re-asserted immediately
+     * before the premaster is drawn: the gate lives in sendClientHello because
+     * failing there means nothing was ever put on the wire, but the value it
+     * protects is drawn two methods later, and a future reordering that skipped
+     * the gate would otherwise be silent.
+     */
+    private boolean entropyGateOk;
     private byte[] master;
     private TlsRecord rec;
 
@@ -171,18 +175,81 @@ public final class TlsClient {
         sendFinished();
         readServerFinished();
         done = true;
+
+        // A successful handshake is the point in this app's life where the most real
+        // entropy has just been gathered: two jitter harvests, the network round-trip
+        // timings, and whatever the user typed before the sync fired. Roll the stored
+        // seed forward so the NEXT launch inherits it. Doing it only at startup, as
+        // the first fix did, threw all of that away -- destroyApp() is not called when
+        // the user quits via notifyDestroyed and a battery pull never calls anything,
+        // so the run-to-run chain grew by exactly one startup stir per launch.
+        //
+        // Once per successful handshake, not per record or per request: on this app
+        // the write is a whole-table RMS rewrite. Entropy.persistSeed swallows any
+        // storage failure, so a full flash cannot fail a handshake that has already
+        // completed.
+        Entropy.persistSeed();
     }
 
     private void sendClientHello() throws IOException {
-        // Two independent additions to the pool before the only random value in this
-        // handshake that an attacker sees in the clear: the wall clock (weak, but free
-        // and different every run) and a jitter harvest measured in clock tick-overs.
-        // The harvest is kept because those 28 bytes go out in the clear and let anyone
-        // who can guess the pool state CONFIRM the guess offline; the tick count is kept
-        // because a stir that harvested nothing has to be visible to the premaster step
-        // below rather than silently passing for a "generous" one.
+        // EVERY deliberate entropy harvest for this whole handshake happens here,
+        // before a single byte reaches the wire. That ordering is the fix for a
+        // demonstrated break, and it is worth being precise about why, because the
+        // obvious placement -- harvest again just before the premaster, where the
+        // secret is -- is the one that fails.
+        //
+        // The 28 bytes below go out in the clear, so for any GUESSED pool state an
+        // attacker can compute them and compare: they are a 224-bit offline check
+        // on the pool at this instant. Anything already in the pool when they are
+        // drawn is therefore confirmable on its own, without touching anything
+        // added later. When the harvest was split -- some before the hello, some
+        // before the premaster -- that check let the attacker solve the two halves
+        // INDEPENDENTLY, paying 2^a + 2^b instead of 2^(a+b). The second audit ran
+        // exactly this against the production call order and dropped a 2^32 joint
+        // space in 61,880 guesses, recovering the premaster in 553ms.
+        //
+        // Moving the whole harvest in front of the publication restores the
+        // product: the same 224-bit oracle now costs the attacker the entire
+        // harvest at once, because there is no later instalment left to search
+        // separately. Two stirs rather than one because the budget was always two
+        // stirs' worth (~130ms) and splitting it lets the gate below require both
+        // to have measured jitter, which one long stir could not distinguish from
+        // one lucky stretch.
         Entropy.feed(System.currentTimeMillis());
-        helloTicks = Entropy.stir(STIR_TICKS);
+        int gaps1 = Entropy.stirJitter(STIR_TICKS);
+        Entropy.feed(System.currentTimeMillis());
+        int gaps2 = Entropy.stirJitter(STIR_TICKS);
+
+        // Fail closed, and fail BEFORE the hello rather than before the premaster:
+        // by the time the premaster is drawn the 28 bytes are already published and
+        // have already committed the pool, so the last point at which refusing
+        // costs the attacker nothing is here.
+        //
+        // The condition measures jitter (distinct gaps between tick-overs), not
+        // tick COUNT. The count answers "did the clock change value", which on a
+        // device where one loop iteration takes >= 1ms is trivially yes with a spin
+        // trace of 1,2,3,...,N and zero unpredictability absorbed -- the old guard
+        // passed that regime with a full harvest. BOTH stirs must clear the bar,
+        // not either: one is a sample of one.
+        //
+        // And Entropy.isSeeded() now means "a plausible device secret is in the
+        // pool" rather than "seed() was called with something non-empty", which is
+        // what made the old guard unreachable from the second launch onward.
+        //
+        // Reaching the throw takes a device with no measurable clock jitter AND no
+        // token, no vault key and no stored seed. The honest answer to that
+        // combination is no connection: a premaster from that pool is a published
+        // one, and this connection is carrying the token.
+        entropyGateOk = gaps1 >= Entropy.MIN_JITTER_GAPS
+                && gaps2 >= Entropy.MIN_JITTER_GAPS;
+        if (!entropyGateOk && !Entropy.isSeeded()) {
+            throw new TlsException("TLS: no usable entropy for the premaster secret"
+                    + " (clock jitter " + gaps1 + "/" + gaps2 + " distinct gaps, need "
+                    + Entropy.MIN_JITTER_GAPS + "; no device secret seeded)");
+        }
+        // Past the gate the seed carried it, so record that too: the assertion
+        // before the premaster asks whether the gate ran, not which arm passed.
+        entropyGateOk = true;
 
         long secs = System.currentTimeMillis() / 1000L;
         clientRandom = new byte[32];
@@ -190,7 +257,11 @@ public final class TlsClient {
         clientRandom[1] = (byte) (secs >>> 16);
         clientRandom[2] = (byte) (secs >>> 8);
         clientRandom[3] = (byte) secs;
-        byte[] rnd = Entropy.random(28);
+        // PUBLIC stream: these bytes are about to be broadcast. Drawing them from
+        // the same stream as the premaster would mean publishing a block of the
+        // stream the premaster comes out of; the domain-separation label makes
+        // this draw reveal nothing about that stream (Entropy class comment 6).
+        byte[] rnd = Entropy.randomPublic(28);
         System.arraycopy(rnd, 0, clientRandom, 4, 28);
 
         byte[] exts = extensions();
@@ -352,30 +423,27 @@ public final class TlsClient {
     private byte[] sendClientKeyExchange(byte[] leafDer) throws IOException {
         X509 leaf = X509.parse(leafDer);
         // The server flight just arrived over the network, so the time it took is a
-        // real, externally-influenced quantity - the best entropy source this device
-        // gets. Fold it in before the premaster, which is the one value in this
-        // handshake that must stay secret forever.
+        // real, externally-influenced quantity. It is folded in because it is free and
+        // more input never hurts -- but NOTHING here is counted on, and there is no
+        // stir at this point any more. Entropy added after the ClientHello is entropy
+        // the 28 published bytes do not commit to, which is precisely what let the
+        // second audit search it separately for 2^b instead of jointly for 2^(a+b);
+        // the whole harvest now sits in front of the hello (see sendClientHello).
         Entropy.feed(System.currentTimeMillis());
-        int kexTicks = Entropy.stir(STIR_TICKS);
 
-        // Fail closed. If neither stir observed the clock tick even once, this device's
-        // jitter source produced nothing; if seed() has also never run, the pool holds
-        // only class-load time, freeMemory() and the wall clock -- all of which an
-        // observer who timestamped the TCP SYN can brute-force, and the 28 ClientHello
-        // bytes already sent let them confirm the guess for free. A premaster drawn
-        // from that pool is a published one. An audit demonstrated exactly this
-        // recovery, so refusing here is not a hypothetical safeguard: it is the point
-        // at which the connection would otherwise hand over the token it is carrying.
-        // Reaching this on a configured phone takes a broken currentTimeMillis() AND
-        // an empty config; the honest answer to that combination is no connection.
-        if (helloTicks == 0 && kexTicks == 0 && !Entropy.isSeeded()) {
-            throw new TlsException("TLS: no usable entropy for the premaster secret"
-                    + " (no clock jitter, no seed)");
+        // The gate that decides whether this pool may produce a premaster at all ran
+        // in sendClientHello, before anything was published. This is the assertion
+        // that it ran: a reordering that reached the secret without it must stop here
+        // rather than quietly emit a guessable premaster.
+        if (!entropyGateOk) {
+            throw new TlsException("TLS: premaster drawn before the entropy gate");
         }
 
         byte[] preMaster = new byte[48];
         preMaster[0] = (byte) VER_HI;
         preMaster[1] = (byte) VER_LO;
+        // SECRET stream. This is the one value in the handshake that must stay secret
+        // forever; for a static-RSA suite it IS the session.
         byte[] rnd = Entropy.random(46);
         System.arraycopy(rnd, 0, preMaster, 2, 46);
 
@@ -419,7 +487,13 @@ public final class TlsClient {
         // Into the transcript BEFORE it is sealed: the server's Finished covers this
         // message, so the hash used to check it must already include it.
         appendTranscript(msg);
-        writeRecord(CT_HANDSHAKE, rec.seal(CT_HANDSHAKE, msg, Entropy.random(16)));
+        // PUBLIC stream: the explicit CBC IV is prepended to the record in the clear,
+        // so like ClientHello.random it is 16 more bytes of pool output the attacker
+        // gets for free -- one per record, for the life of the connection. It still
+        // has to be UNPREDICTABLE in advance (that is what the TLS 1.1+ explicit IV
+        // is for, against BEAST), and it is: a public-stream block is HMAC under the
+        // same unknown pool. Only its destination differs.
+        writeRecord(CT_HANDSHAKE, rec.seal(CT_HANDSHAKE, msg, Entropy.randomPublic(16)));
     }
 
     private void readServerFinished() throws IOException {
@@ -514,6 +588,9 @@ public final class TlsClient {
         em[1] = 2;
         int filled = 0;
         while (filled < psLen) {
+            // SECRET stream: PS sits inside the RSA ciphertext next to the premaster
+            // and never appears in the clear, so it belongs on the same side of the
+            // domain separation as the premaster itself.
             byte[] r = Entropy.random(psLen - filled);
             for (int i = 0; i < r.length && filled < psLen; i++) {
                 if (r[i] != 0) {
@@ -548,7 +625,8 @@ public final class TlsClient {
             int len = Math.min(MAX_PLAIN, appData.length - off);
             byte[] chunk = new byte[len];
             System.arraycopy(appData, off, chunk, 0, len);
-            writeRecord(CT_APPDATA, rec.seal(CT_APPDATA, chunk, Entropy.random(16)));
+            // PUBLIC stream: the explicit CBC IV goes out in the clear. See sendFinished.
+            writeRecord(CT_APPDATA, rec.seal(CT_APPDATA, chunk, Entropy.randomPublic(16)));
             off += len;
         }
     }
@@ -607,8 +685,9 @@ public final class TlsClient {
         closed = true;
         try {
             if (rec != null && done) {
+                // PUBLIC stream: explicit CBC IV, in the clear. See sendFinished.
                 writeRecord(CT_ALERT, rec.seal(CT_ALERT, new byte[] { 1, 0 },
-                        Entropy.random(16)));
+                        Entropy.randomPublic(16)));
             }
         } catch (Throwable t) {
             // ignored on purpose

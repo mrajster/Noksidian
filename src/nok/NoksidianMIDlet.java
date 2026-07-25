@@ -138,6 +138,9 @@ public class NoksidianMIDlet extends MIDlet implements SyncListener {
         }
         started = true;
         Config.load();
+        // Register the sink BEFORE seeding: seedEntropy() rolls the stored seed
+        // forward through it, and an unregistered sink would silently skip that.
+        Entropy.setSeedStore(new SeedWriter());
         seedEntropy(); // before anything can reach the network; needs Config loaded
         Theme.load();
         String vault = Config.get("vault", "");
@@ -188,26 +191,62 @@ public class NoksidianMIDlet extends MIDlet implements SyncListener {
      * <p>An unconfigured first run has none of these, so it falls back to the
      * clock-jitter stir below and whatever the user types before the first sync -
      * which is exactly why TlsClient refuses to build a premaster when the stir
-     * harvests nothing AND nothing was ever seeded.
+     * measures no jitter AND nothing was ever seeded.
      *
      * <p>Never throws: a corrupt or missing rng.seed, or an RMS store that will
      * not take the new one, must degrade to "less entropy" and never to "the app
      * does not start". Every step is independently guarded for that reason.
      */
-    private static void seedEntropy() {
+    public static void seedEntropy() {
+        seedEntropy(null, null);
+    }
+
+    /**
+     * seedEntropy() plus credentials that are on screen but NOT yet in Config.
+     *
+     * <p>This overload exists because of a gap the second entropy audit found in
+     * the first-run sequence. Startup seeds from the SAVED gh.token, which on a
+     * fresh install is empty; the user then types the PAT and presses Test, and
+     * that Test opens a real TLS handshake carrying the token with no device
+     * secret in the pool at all - the one handshake where the fallback is bare
+     * clock jitter is the very handshake that first transmits the credential. The
+     * token only reached the pool on the NEXT launch. Settings.test() therefore
+     * calls this with the pending values first, so the secret is in the pool
+     * before the connection that carries it. The vault key travels the same path
+     * for the same reason.
+     *
+     * <p>Both arguments may be null or empty, in which case this is exactly
+     * seedEntropy(): Entropy.seed ignores empty material and no longer lets it
+     * latch the seeded flag.
+     */
+    public static void seedEntropy(String pendingToken, String pendingKey) {
         try {
             String stored = Config.get(RNG_SEED, "");
             if (stored.length() > 0) {
                 try {
                     // Base64.decode throws IllegalArgumentException on a corrupt
-                    // value; a truncated or hand-edited seed is simply skipped.
-                    Entropy.seed(Base64.decode(stored));
+                    // value, but it is LENIENT: decode("not base64 at all")
+                    // returns bytes rather than throwing, so a mangled record used
+                    // to yield a short seed that still latched isSeeded() and
+                    // disabled TlsClient's fail-closed guard for the life of the
+                    // install. Only a record of exactly the length this code
+                    // writes is accepted; anything else is treated as absent.
+                    byte[] prev = Base64.decode(stored);
+                    if (prev != null && prev.length == Entropy.SEED_LEN) {
+                        Entropy.seed(prev);
+                    }
                 } catch (Throwable t) {
                     // corrupt seed: no worse off than a first run
                 }
             }
             Entropy.seed(Utf8.encode(Config.get("gh.token", "")));
             Entropy.seed(Utf8.encode(Config.get("crypt.dk", "")));
+            if (pendingToken != null) {
+                Entropy.seed(Utf8.encode(pendingToken));
+            }
+            if (pendingKey != null) {
+                Entropy.seed(Utf8.encode(pendingKey));
+            }
             // Free per-boot variation. Weak on their own (the audit brute-forced
             // exactly these), but they cost nothing and make two consecutive runs
             // with an identical stored seed differ.
@@ -217,14 +256,35 @@ public class NoksidianMIDlet extends MIDlet implements SyncListener {
             // so the seed written below carries a harvest of its own even on a
             // phone with no token and no vault key.
             Entropy.stir();
-            // Roll the seed forward NOW rather than at exit: destroyApp() is not
-            // called when the user quits via notifyDestroyed(), and a phone that
-            // runs out of battery never gets a shutdown hook at all. Writing it
-            // here means the only way to replay a seed is to lose the RMS write
-            // itself, and Config.set swallows that too.
-            Config.set(RNG_SEED, Base64.encode(Entropy.random(32)));
+            // Roll the seed forward NOW rather than only at exit: destroyApp() is
+            // not called when the user quits via notifyDestroyed(), and a phone
+            // that runs out of battery never gets a shutdown hook at all. It is
+            // rewritten again after every successful TLS handshake
+            // (TlsClient.handshake -> Entropy.persistSeed), so a session's
+            // harvest survives into the next launch instead of being discarded.
+            Entropy.persistSeed();
         } catch (Throwable t) {
             // Entropy bookkeeping never blocks startup.
+        }
+    }
+
+    /**
+     * Where Entropy.persistSeed() writes. Registered once, from startApp(), before
+     * anything can reach the network.
+     *
+     * <p>nok.core may not import javax.* (CONTRACTS.md) and rng.seed lives in an
+     * RMS record behind nok.sys.Config, so Entropy exposes this sink and the
+     * javax side fills it - the same seam shape as seed(byte[]).
+     *
+     * <p>Config.set is a whole-table RMS rewrite, which is why persistSeed() is
+     * called once per successful handshake and not per request. Failures are
+     * swallowed by Config.set itself and again by persistSeed(): losing this
+     * write costs the next launch some entropy and must never cost the current
+     * one its connection.
+     */
+    private static final class SeedWriter implements Entropy.SeedStore {
+        public void save(byte[] seed) {
+            Config.set(RNG_SEED, Base64.encode(seed));
         }
     }
 

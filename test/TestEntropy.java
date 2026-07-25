@@ -26,6 +26,19 @@ import nok.core.Sha256;
  * staged UI sample that is never stranded outside it. All three fail to even
  * compile against the pre-fix Entropy, which is the point.
  *
+ * <p>A SECOND audit then broke that fix's arithmetic without breaking any of its
+ * primitives, and four more suites answer it. suiteStreamSeparation replays the
+ * auditor's own attack against the real class -- it shows the PRE-fix call order
+ * letting a published draw confirm half the search space on its own (cost A+B)
+ * and the POST-fix order refusing the same shortcut across its entire range
+ * (cost A*B). suiteHarvestQuality drives the device regime where the clock ticks
+ * on every loop iteration, which a desktop JVM cannot reach by spinning and in
+ * which the old "did we see a tick" check reported a full harvest of nothing.
+ * suiteSeedPlausibility pins that a one-byte or all-equal seed no longer latches
+ * isSeeded(), which is what made the fail-closed guard unreachable after the
+ * first launch. suiteSeedPersistence pins the seam that carries a session's
+ * gathered entropy into the next launch instead of discarding it.
+ *
  * No JUnit. test.sh compiles nok/core/** plus test/** with tools/jdk8 javac at
  * -source 1.3 and runs each Test class as a plain main, so check() throws on
  * the first mismatch and test.sh's `set -e` turns the nonzero exit into an
@@ -71,6 +84,40 @@ public final class TestEntropy {
             v >>>= 8;
         }
         return b;
+    }
+
+    /**
+     * The two domain-separation labels, spelled out here rather than read from
+     * Entropy (they are private there, and a test that imported the constant
+     * would pass against a build that had silently dropped the separation).
+     * Changing either string in Entropy without changing it here is meant to
+     * break this suite: the label is part of the key schedule now, and a phone
+     * and a desktop that disagree about it disagree about every derived key.
+     */
+    static final String LABEL_SECRET = "nok/entropy/secret/v1";
+    static final String LABEL_PUBLIC = "nok/entropy/public/v1";
+
+    /** label || counterBytes(ctr), the HMAC message Entropy.extract builds. */
+    static byte[] hmacMsg(String label, long ctr) {
+        byte[] l = bytes(label);
+        byte[] c = longToBytes8(ctr);
+        byte[] m = new byte[l.length + c.length];
+        System.arraycopy(l, 0, m, 0, l.length);
+        System.arraycopy(c, 0, m, l.length, c.length);
+        return m;
+    }
+
+    /** SHA256(pool || data), Entropy's documented mixing step. */
+    static byte[] mix(byte[] pool, byte[] data) {
+        byte[] cat = new byte[pool.length + data.length];
+        System.arraycopy(pool, 0, cat, 0, pool.length);
+        System.arraycopy(data, 0, cat, pool.length, data.length);
+        return Sha256.hash(cat);
+    }
+
+    /** A 32-byte pool state that is a deterministic function of tag. */
+    static byte[] poolFor(int tag) {
+        return Sha256.hash(longToBytes8(tag));
     }
 
     /**
@@ -123,13 +170,14 @@ public final class TestEntropy {
      * Pins the extraction math itself: with the pool forced to a known state
      * via the test-only resetPoolForTests hook (which also resets the output
      * counter to 0), the first output block must equal a hand-computed
-     * HMAC-SHA256(knownPool, counterBytes(0)) using this file's own
-     * independent counter encoding. counterBytes(0) is all-zero regardless of
-     * byte order, so a second block is also checked: it must equal
-     * HMAC-SHA256(reabsorbedPool, counterBytes(1)), where reabsorbedPool is
-     * hand-computed as SHA256(knownPool || block0) per Entropy's documented
-     * re-absorption step. That pins both the non-zero counter encoding AND
-     * the re-absorb step in one assertion, independent of Entropy's own code.
+     * HMAC-SHA256(knownPool, LABEL_SECRET || counterBytes(0)) using this file's
+     * own independent label and counter encoding. counterBytes(0) is all-zero
+     * regardless of byte order, so a second block is also checked: it must equal
+     * HMAC-SHA256(reabsorbedPool, LABEL_SECRET || counterBytes(1)), where
+     * reabsorbedPool is hand-computed as SHA256(knownPool || block0) per
+     * Entropy's documented re-absorption step. That pins the label, the non-zero
+     * counter encoding AND the re-absorb step in one assertion, independent of
+     * Entropy's own code.
      */
     static int suiteDeterministicExtraction() {
         int before = count;
@@ -139,17 +187,16 @@ public final class TestEntropy {
         }
         Entropy.resetPoolForTests(knownPool);
 
-        byte[] expectBlock0 = Hmac.sha256(knownPool, longToBytes8(0L));
+        byte[] expectBlock0 = Hmac.sha256(knownPool, hmacMsg(LABEL_SECRET, 0L));
         byte[] block0 = Entropy.random(32);
-        check(equalBytes(block0, expectBlock0), "block0 == HMAC(knownPool, counter=0)");
+        check(equalBytes(block0, expectBlock0),
+                "block0 == HMAC(knownPool, secretLabel||counter=0)");
 
-        byte[] cat = new byte[32 + 32];
-        System.arraycopy(knownPool, 0, cat, 0, 32);
-        System.arraycopy(expectBlock0, 0, cat, 32, 32);
-        byte[] reabsorbedPool = Sha256.hash(cat);
-        byte[] expectBlock1 = Hmac.sha256(reabsorbedPool, longToBytes8(1L));
+        byte[] reabsorbedPool = mix(knownPool, expectBlock0);
+        byte[] expectBlock1 = Hmac.sha256(reabsorbedPool, hmacMsg(LABEL_SECRET, 1L));
         byte[] block1 = Entropy.random(32);
-        check(equalBytes(block1, expectBlock1), "block1 == HMAC(reabsorbedPool, counter=1)");
+        check(equalBytes(block1, expectBlock1),
+                "block1 == HMAC(reabsorbedPool, secretLabel||counter=1)");
         return count - before;
     }
 
@@ -370,6 +417,349 @@ public final class TestEntropy {
         return count - before;
     }
 
+    /**
+     * REGRESSION (second audit, finding 1). The public and secret streams must be
+     * cryptographically separated, and the harvest ordering that separation is
+     * built on must actually buy the product rather than the sum.
+     *
+     * <p>Part A pins the separation itself: both streams are HMAC over the same
+     * pool and the same shared counter, differing ONLY by the label prefix, so a
+     * build that dropped the label would produce identical blocks here.
+     *
+     * <p>Parts B and C are the auditor's ProbeSplit part 2, run against the real
+     * nok.core.Entropy instead of a mirror of it. B replays the PRE-fix call
+     * order -- some entropy (X), then the published draw, then the rest (Y), then
+     * the secret -- and shows the attacker confirms X on its own without ever
+     * guessing Y: cost A+B. C replays the POST-fix order that
+     * TlsClient.sendClientHello now uses, with the whole harvest in front of the
+     * publication, and shows that the same X-only search confirms NOTHING across
+     * its entire range, so the attacker is back to searching A*B jointly.
+     *
+     * <p>B is not decoration: without it, C would pass just as happily against an
+     * oracle that never confirms anything at all, and the suite would be
+     * measuring nothing.
+     */
+    static int suiteStreamSeparation() {
+        int before = count;
+        byte[] known = poolFor(0x5eed);
+
+        // ---- A. the label is really in the HMAC message ----
+        Entropy.resetPoolForTests(known);
+        byte[] pub0 = Entropy.randomPublic(32);
+        check(equalBytes(pub0, Hmac.sha256(known, hmacMsg(LABEL_PUBLIC, 0L))),
+                "randomPublic block0 == HMAC(pool, publicLabel||counter=0)");
+
+        Entropy.resetPoolForTests(known);
+        byte[] sec0 = Entropy.random(32);
+        check(!equalBytes(pub0, sec0),
+                "the two streams give DIFFERENT blocks from the same pool and counter");
+
+        // The counter is shared, not per stream: after a public draw the secret
+        // stream continues at counter 1, so no (pool, message) pair is reusable.
+        Entropy.resetPoolForTests(known);
+        Entropy.randomPublic(32);
+        byte[] secAfterPub = Entropy.random(32);
+        check(equalBytes(secAfterPub,
+                Hmac.sha256(mix(known, pub0), hmacMsg(LABEL_SECRET, 1L))),
+                "the output counter is shared across the two streams");
+
+        // ---- B. the PRE-fix order: the published bytes confirm X alone ----
+        final int SPACE = 128;
+        long trueX = 77;
+        long trueY = 41;
+        Entropy.resetPoolForTests(known);
+        Entropy.feed(trueX);
+        byte[] publishedOld = Entropy.randomPublic(28);
+        Entropy.feed(trueY);
+        byte[] secretOld = Entropy.random(46);
+
+        int confirmedOld = 0;
+        byte[] recoveredOld = null;
+        for (int x = 0; x < SPACE; x++) {
+            Entropy.resetPoolForTests(known);
+            Entropy.feed((long) x);
+            if (equalBytes(Entropy.randomPublic(28), publishedOld)) {
+                confirmedOld++;
+                // Stage 2 is now a SEPARATE search over Y only, from the confirmed
+                // state -- which is the whole break: A + B, never A * B.
+                for (int y = 0; y < SPACE; y++) {
+                    Entropy.resetPoolForTests(known);
+                    Entropy.feed((long) x);
+                    Entropy.randomPublic(28);
+                    Entropy.feed((long) y);
+                    byte[] cand = Entropy.random(46);
+                    if (equalBytes(cand, secretOld)) {
+                        recoveredOld = cand;
+                        break;
+                    }
+                }
+            }
+        }
+        check(confirmedOld == 1,
+                "PRE-fix order: the published bytes confirm the pre-publish state alone");
+        check(recoveredOld != null,
+                "PRE-fix order: premaster then falls to a second, independent search");
+
+        // ---- C. the POST-fix order: nothing is confirmable short of the whole ----
+        Entropy.resetPoolForTests(known);
+        Entropy.feed(trueX);
+        Entropy.feed(trueY);
+        byte[] publishedNew = Entropy.randomPublic(28);
+        byte[] secretNew = Entropy.random(46);
+
+        // The same stage-1 search the attacker won above: guess X, fix Y at a
+        // wrong value, ask the 224-bit oracle. Across the ENTIRE X range it must
+        // never fire, because the pool the published bytes commit to now contains
+        // Y as well.
+        int confirmedNew = 0;
+        long wrongY = trueY + 1;
+        for (int x = 0; x < SPACE; x++) {
+            Entropy.resetPoolForTests(known);
+            Entropy.feed((long) x);
+            Entropy.feed(wrongY);
+            if (equalBytes(Entropy.randomPublic(28), publishedNew)) {
+                confirmedNew++;
+            }
+        }
+        check(confirmedNew == 0,
+                "POST-fix order: no single-variable search confirms the published bytes");
+
+        // And the joint search does find it, so the failure above is the ordering
+        // and not a broken comparison.
+        int jointHits = 0;
+        byte[] recoveredNew = null;
+        for (int x = 0; x < SPACE && recoveredNew == null; x++) {
+            for (int y = 0; y < SPACE; y++) {
+                Entropy.resetPoolForTests(known);
+                Entropy.feed((long) x);
+                Entropy.feed((long) y);
+                if (equalBytes(Entropy.randomPublic(28), publishedNew)) {
+                    jointHits++;
+                    recoveredNew = Entropy.random(46);
+                    break;
+                }
+            }
+        }
+        check(jointHits == 1 && recoveredNew != null && equalBytes(recoveredNew, secretNew),
+                "POST-fix order: only the JOINT search recovers it (cost A*B, not A+B)");
+
+        // Publishing must not leak the secret stream even when the attacker holds
+        // arbitrarily much public output: 8 public blocks from the state that
+        // precedes the secret draw must not reproduce the secret block.
+        Entropy.resetPoolForTests(known);
+        byte[] lots = Entropy.randomPublic(256);
+        Entropy.resetPoolForTests(known);
+        byte[] secretBlk = Entropy.random(32);
+        for (int i = 0; i + 32 <= lots.length; i += 32) {
+            byte[] blk = new byte[32];
+            System.arraycopy(lots, i, blk, 0, 32);
+            check(!equalBytes(blk, secretBlk),
+                    "public block " + (i / 32) + " is not the secret stream's block");
+        }
+        return count - before;
+    }
+
+    /**
+     * REGRESSION (second audit, finding 2a/2b). A stir must be judged on whether
+     * anything unpredictable was observed, not on whether the clock changed value.
+     *
+     * <p>The regime that breaks the old check cannot be produced on a desktop JVM
+     * by actually spinning -- it needs a device where one loop iteration costs a
+     * whole millisecond -- so it is reached two ways here: gapVariety() is a pure
+     * function and is handed the exact degenerate trace directly, and
+     * STIR_MODE_NO_JITTER drives the real absorb-and-measure path with that same
+     * trace so the production code is what gets exercised.
+     */
+    static int suiteHarvestQuality() {
+        int before = count;
+
+        // The degenerate trace: one tick-over per iteration, spins 1,2,3,...,64.
+        // Every gap is 1, so exactly one distinct value -- and the TICK COUNT is a
+        // full 64, which is what the old guard looked at and passed.
+        int[] flat = new int[64];
+        for (int i = 0; i < 64; i++) {
+            flat[i] = i + 1;
+        }
+        check(Entropy.gapVariety(flat, 64) == 1,
+                "a 1,2,3,...,N spin trace scores exactly 1 distinct gap");
+        check(1 < Entropy.MIN_JITTER_GAPS,
+                "and 1 is below MIN_JITTER_GAPS, so that harvest is rejected");
+
+        // A trace with real jitter: gaps 100,101,...  Distinct by construction.
+        int[] jittery = new int[64];
+        int acc = 0;
+        for (int i = 0; i < 64; i++) {
+            acc += 100 + i;
+            jittery[i] = acc;
+        }
+        check(Entropy.gapVariety(jittery, 64) == 64, "64 distinct gaps are all counted");
+        check(Entropy.gapVariety(new int[0], 0) == 0, "an empty harvest scores 0");
+
+        // A trace that alternates between two gap values is still near-constant:
+        // it is the >=1ms-per-iteration regime with one bit of wobble, and 2 is
+        // below the bar on purpose.
+        int[] alternating = new int[16];
+        acc = 0;
+        for (int i = 0; i < 16; i++) {
+            acc += (i % 2 == 0) ? 3 : 4;
+            alternating[i] = acc;
+        }
+        check(Entropy.gapVariety(alternating, 16) == 2,
+                "an alternating trace scores 2 distinct gaps");
+        check(2 < Entropy.MIN_JITTER_GAPS, "and 2 is still below MIN_JITTER_GAPS");
+
+        // Now the same thing through the production path.
+        Entropy.setStirModeForTests(Entropy.STIR_MODE_NO_JITTER);
+        int gaps = Entropy.stirJitter(64);
+        check(gaps == 1, "a zero-jitter stir REPORTS 1 distinct gap");
+        check(Entropy.lastStirTicks() == 64,
+                "...while the tick count says 64, which is why counting ticks was wrong");
+        check(Entropy.lastStirGaps() == 1, "lastStirGaps() reports the measurement");
+        check(gaps < Entropy.MIN_JITTER_GAPS, "a zero-jitter harvest fails the bar");
+
+        Entropy.setStirModeForTests(Entropy.STIR_MODE_STARVED);
+        check(Entropy.stirJitter(64) == 0, "a starved stir reports 0 distinct gaps");
+        check(Entropy.lastStirTicks() == 0, "a starved stir reports 0 ticks");
+
+        Entropy.setStirModeForTests(Entropy.STIR_MODE_REAL);
+        // A real stir on any host whose busy-loop is faster than its millisecond
+        // clock. If THIS ever fails, the host running the suite is itself in the
+        // degenerate regime, which is worth knowing.
+        int realGaps = Entropy.stirJitter(32);
+        check(realGaps >= Entropy.MIN_JITTER_GAPS,
+                "a real stir on this host clears MIN_JITTER_GAPS (got " + realGaps + ")");
+
+        // stirCount() must see every stir, whatever mode produced it: TestTlsClient
+        // uses it to pin WHEN the handshake stirs relative to what it publishes.
+        int c0 = Entropy.stirCount();
+        Entropy.stir(2);
+        Entropy.stirForTests(2, 0);
+        check(Entropy.stirCount() == c0 + 2, "stirCount() counts every stir");
+        return count - before;
+    }
+
+    /**
+     * REGRESSION (second audit, finding 2c). isSeeded() is a SAFETY condition --
+     * TlsClient will build a premaster on a jitter-free device if it is true -- so
+     * it has to mean "material that could plausibly carry entropy" and not "some
+     * non-empty bytes arrived". It used to mean the latter, and because the
+     * startup path writes rng.seed on every launch, that made it permanently true
+     * from the second launch onward on every device that had ever run the app.
+     */
+    static int suiteSeedPlausibility() {
+        int before = count;
+        byte[] known = poolFor(0xb10c);
+
+        Entropy.resetPoolForTests(known);
+        Entropy.seed(bytes("x"));
+        check(!Entropy.isSeeded(), "one byte does not count as seeded");
+
+        Entropy.resetPoolForTests(known);
+        Entropy.seed(new byte[32]);
+        check(!Entropy.isSeeded(),
+                "32 zero bytes (a blank or restored RMS record) do not count as seeded");
+
+        Entropy.resetPoolForTests(known);
+        byte[] erased = new byte[32];
+        for (int i = 0; i < erased.length; i++) {
+            erased[i] = (byte) 0xff;
+        }
+        Entropy.seed(erased);
+        check(!Entropy.isSeeded(), "32 x 0xff (erased flash) does not count as seeded");
+
+        Entropy.resetPoolForTests(known);
+        Entropy.seed(bytes("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        check(!Entropy.isSeeded(), "a repeated ASCII character does not count as seeded");
+
+        Entropy.resetPoolForTests(known);
+        Entropy.seed(bytes("abcabca"));
+        check(!Entropy.isSeeded(), "7 bytes is below the minimum seed length");
+
+        Entropy.resetPoolForTests(known);
+        Entropy.seed(bytes("abcdefgh"));
+        check(Entropy.isSeeded(), "8 varied bytes do count as seeded");
+
+        Entropy.resetPoolForTests(known);
+        Entropy.seed(bytes("ghp_0123456789abcdefghijABCDEFGHIJklmnop"));
+        check(Entropy.isSeeded(), "a real 40-char GitHub token counts as seeded");
+
+        Entropy.resetPoolForTests(known);
+        byte[] threeValues = new byte[32];
+        for (int i = 0; i < threeValues.length; i++) {
+            threeValues[i] = (byte) ('a' + (i % 3));
+        }
+        Entropy.seed(threeValues);
+        check(!Entropy.isSeeded(), "3 distinct byte values are below the variety floor");
+
+        // Implausible material is still MIXED. Rejecting it from the flag is a
+        // statement about what may be relied on, not a reason to throw input away:
+        // a hash chain can only get better.
+        Entropy.resetPoolForTests(known);
+        byte[] noSeed = Entropy.random(32);
+        Entropy.resetPoolForTests(known);
+        Entropy.seed(new byte[32]);
+        byte[] withZeroSeed = Entropy.random(32);
+        check(!equalBytes(noSeed, withZeroSeed),
+                "implausible material is still absorbed into the pool");
+        return count - before;
+    }
+
+    /**
+     * REGRESSION (second audit, finding 4). The persisted seed used to be written
+     * ~30ms into startup and never again, so every bit a session gathered -- both
+     * handshake harvests, the network timings, every key press -- was discarded at
+     * exit and the run-to-run chain grew by one startup stir per launch.
+     * Entropy.persistSeed() is the seam that rewrites it after real entropy has
+     * just been gathered; TlsClient calls it on a successful handshake.
+     */
+    static int suiteSeedPersistence() {
+        int before = count;
+
+        // No store registered: a no-op, not a crash. This is the state every other
+        // suite in this file runs in.
+        Entropy.setSeedStore(null);
+        Entropy.persistSeed();
+        check(true, "persistSeed() with no store registered is a no-op");
+
+        CaptureStore cap = new CaptureStore();
+        Entropy.setSeedStore(cap);
+        Entropy.persistSeed();
+        check(cap.calls == 1, "persistSeed() reaches the registered store");
+        check(cap.last != null && cap.last.length == Entropy.SEED_LEN,
+                "the persisted seed is exactly Entropy.SEED_LEN bytes");
+        byte[] first = cap.last;
+        Entropy.persistSeed();
+        check(!equalBytes(first, cap.last),
+                "two persisted seeds differ (the pool advanced between them)");
+
+        // A store that throws must not propagate: this runs at the end of a
+        // handshake that has already succeeded, and a full flash may not undo it.
+        Entropy.setSeedStore(new ThrowingStore());
+        Entropy.persistSeed();
+        check(true, "a store that throws does not propagate out of persistSeed()");
+
+        Entropy.setSeedStore(null);
+        return count - before;
+    }
+
+    /** Records what persistSeed() hands it. */
+    static final class CaptureStore implements Entropy.SeedStore {
+        byte[] last;
+        int calls;
+
+        public void save(byte[] seed) {
+            last = seed;
+            calls++;
+        }
+    }
+
+    /** Stands in for an RMS store that is full or unwritable. */
+    static final class ThrowingStore implements Entropy.SeedStore {
+        public void save(byte[] seed) {
+            throw new RuntimeException("RMS full");
+        }
+    }
+
     public static void main(String[] args) {
         int nBasic = suiteBasic();
         int nAdvance = suiteStateAdvances();
@@ -378,6 +768,10 @@ public final class TestEntropy {
         int nStir = suiteStirReports();
         int nSeed = suiteSeedSeparation();
         int nEvent = suiteEventStaging();
+        int nStream = suiteStreamSeparation();
+        int nQuality = suiteHarvestQuality();
+        int nPlaus = suiteSeedPlausibility();
+        int nPersist = suiteSeedPersistence();
         System.out.println("basic: " + nBasic);
         System.out.println("state-advances: " + nAdvance);
         System.out.println("deterministic-extraction: " + nDet);
@@ -385,6 +779,10 @@ public final class TestEntropy {
         System.out.println("stir-reports: " + nStir);
         System.out.println("seed-separation: " + nSeed);
         System.out.println("event-staging: " + nEvent);
+        System.out.println("stream-separation: " + nStream);
+        System.out.println("harvest-quality: " + nQuality);
+        System.out.println("seed-plausibility: " + nPlaus);
+        System.out.println("seed-persistence: " + nPersist);
         System.out.println("ALL PASS " + count);
     }
 }

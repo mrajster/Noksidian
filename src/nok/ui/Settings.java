@@ -775,6 +775,12 @@ public final class Settings extends UiScreen
         // a later Back must not revert it.
         committed = true;
         persist();
+        // A token that has just been saved is a device secret the pool may not
+        // have seen yet (a user who saves without pressing Test), and the sync
+        // engine is restarted a few lines below, so the next handshake can be
+        // seconds away. Re-seeding reads the values straight back out of Config,
+        // which persist() has just written, so no pending values are needed here.
+        NoksidianMIDlet.seedEntropy();
         // Re-derive the palette and the body font metrics from the values
         // just written, so the confirmation dialog below already draws in
         // the saved theme.
@@ -834,6 +840,22 @@ public final class Settings extends UiScreen
             public void run() {
                 String msg;
                 try {
+                    // Put the on-screen token into the entropy pool BEFORE the
+                    // handshake that carries it. On a fresh install the startup
+                    // seeding ran against an empty Config, so without this the
+                    // first-ever direct connection - which is usually this one,
+                    // since Test is how a new token gets checked - draws its
+                    // premaster from a pool holding nothing but the clock and a
+                    // jitter harvest, and the token would only reach the pool on
+                    // the NEXT launch. Reuses the MIDlet's seeding entry point
+                    // rather than repeating it: that method owns the stored-seed
+                    // validation, the vault key and rolling rng.seed forward, and
+                    // a second copy here would drift from it.
+                    //
+                    // On this thread and not the event thread: it spends ~32ms
+                    // stirring plus an RMS write, and the connection it is
+                    // seeding for is about to spend a GPRS round trip anyway.
+                    NoksidianMIDlet.seedEntropy(token, null);
                     msg = testConnection(owner, repo, branch, token, api,
                             direct);
                 } catch (Throwable t) {

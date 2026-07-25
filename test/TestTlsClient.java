@@ -9,6 +9,7 @@ import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import nok.core.Entropy;
 import nok.core.tls.TlsClient;
 import nok.core.tls.TlsException;
 import nok.core.tls.TlsRecord;
@@ -64,6 +65,10 @@ import nok.core.tls.TlsRecord;
  *  - full handshake + application data both ways + close_notify
  *  - protocol errors: wrong suite, wrong version, alert, ServerKeyExchange,
  *    CertificateRequest, untrusted chain, forged server Finished, malformed records
+ *  - entropy: that every jitter harvest happens BEFORE the ClientHello publishes
+ *    28 bytes of pool output (the ordering an audit broke), that a device with no
+ *    measurable jitter and no device secret is refused before a single byte goes
+ *    on the wire, and that a successful handshake rolls the persisted seed forward
  */
 public final class TestTlsClient {
 
@@ -850,6 +855,193 @@ public final class TestTlsClient {
         return script(verHi, verLo, 0x002f, chain, 0);
     }
 
+    // ---- 5b. entropy: harvest ordering, the fail-closed gate, seed rollover --
+
+    /**
+     * An OutputStream that snapshots Entropy.stirCount() the first time the
+     * client writes anything, then passes every byte through to the real one.
+     * The first write IS the ClientHello record, so the snapshot is exactly "how
+     * many stirs had happened when the 28 published random bytes went out".
+     */
+    static final class StirWatcher extends java.io.OutputStream {
+        private final ByteArrayOutputStream sink;
+        int stirsAtFirstWrite = -1;
+
+        StirWatcher(ByteArrayOutputStream sink) {
+            this.sink = sink;
+        }
+
+        private void mark() {
+            if (stirsAtFirstWrite < 0) {
+                stirsAtFirstWrite = Entropy.stirCount();
+            }
+        }
+
+        public void write(int b) throws IOException {
+            mark();
+            sink.write(b);
+        }
+
+        public void write(byte[] b, int off, int len) throws IOException {
+            mark();
+            sink.write(b, off, len);
+        }
+    }
+
+    /** Captures what TlsClient hands Entropy.persistSeed() on success. */
+    static final class CaptureStore implements Entropy.SeedStore {
+        byte[] last;
+        int calls;
+
+        public void save(byte[] seed) {
+            last = seed;
+            calls++;
+        }
+    }
+
+    /**
+     * REGRESSION (second audit, finding 1). Every deliberate entropy harvest for
+     * a handshake must be in the pool BEFORE the ClientHello publishes 28 bytes
+     * of pool output.
+     *
+     * <p>Why the ordering and not the bytes: the 28 published bytes are a 224-bit
+     * offline check on the pool state at the instant they are drawn, so whatever
+     * is in the pool by then is confirmable on its own. When the harvest was
+     * split across the publication the attacker solved the two halves
+     * independently and paid 2^a + 2^b instead of 2^(a+b) -- the auditor dropped
+     * a 2^32 joint space in 61,880 guesses that way. TestEntropy's
+     * suiteStreamSeparation pins the arithmetic; this pins that TlsClient
+     * actually calls in the order that arithmetic assumes, which is the half no
+     * amount of testing inside Entropy can see.
+     */
+    static void entropyOrdering() throws Exception {
+        Server s = new Server(new byte[][] { leafDer });
+        StirWatcher w = new StirWatcher(s.clientOut);
+        int stirsBefore = Entropy.stirCount();
+        TlsClient c = new TlsClient(s, w, HOST, rootDer);
+        c.handshake();
+        int stirsAfter = Entropy.stirCount();
+
+        check(w.stirsAtFirstWrite >= 0, "the client did write a ClientHello");
+        check(w.stirsAtFirstWrite - stirsBefore >= 2,
+                "both handshake stirs happen BEFORE the ClientHello goes out (got "
+                        + (w.stirsAtFirstWrite - stirsBefore) + ")");
+        check(stirsAfter == w.stirsAtFirstWrite,
+                "NOTHING is stirred after the ClientHello: entropy added later is"
+                        + " entropy the published bytes do not commit to");
+        c.close();
+    }
+
+    /**
+     * REGRESSION (second audit, finding 2). The gate must measure jitter, not
+     * count clock transitions, and must fire BEFORE anything is published.
+     *
+     * <p>STIR_MODE_NO_JITTER puts Entropy in the regime of a device where one
+     * loop iteration costs a millisecond: the spin trace is 1,2,3,...,N, so the
+     * old check saw a full 64-tick harvest and waved it through while nothing
+     * unpredictable had been absorbed. That regime is unreachable on a desktop
+     * JVM by spinning, which is why it is forced.
+     */
+    static void entropyFailClosed() throws Exception {
+        byte[] known = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            known[i] = (byte) (0x33 ^ i);
+        }
+        Entropy.setStirModeForTests(Entropy.STIR_MODE_NO_JITTER);
+        try {
+            // Fresh install: no token, no vault key, no stored seed, and a device
+            // whose clock jitter is a constant.
+            Entropy.resetPoolForTests(known);
+            Server s = new Server(new byte[][] { leafDer });
+            TlsClient c = new TlsClient(s, s.clientOut, HOST, rootDer);
+            try {
+                c.handshake();
+                throw new RuntimeException(
+                        "FAIL: handshake ran with no jitter and no seed");
+            } catch (TlsException e) {
+                check(e.getMessage().indexOf("no usable entropy") >= 0,
+                        "a zero-jitter, unseeded pool is refused by name, not by accident");
+            }
+            check(s.clientOut.size() == 0,
+                    "the gate fires before ANY byte is published: nothing on the wire");
+
+            // The same device, once it holds a real secret, is allowed through:
+            // the seed is what the premaster's unpredictability now rests on, and
+            // recovering it requires already holding the token.
+            Entropy.resetPoolForTests(known);
+            Entropy.seed(ascii("ghp_0123456789abcdefghijABCDEFGHIJklmnop"));
+            Server s2 = new Server(new byte[][] { leafDer });
+            TlsClient c2 = new TlsClient(s2, s2.clientOut, HOST, rootDer);
+            c2.handshake();
+            check(s2.clientFinishedOk,
+                    "a seeded pool still handshakes on a jitter-free device");
+            c2.close();
+
+            // A one-byte or all-equal "seed" must NOT buy that pass. This is the
+            // exact latch that made the old guard unreachable from the second
+            // launch onward: rng.seed was written on every startup, so any
+            // non-empty record set the flag forever.
+            Entropy.resetPoolForTests(known);
+            Entropy.seed(new byte[32]);
+            Server s3 = new Server(new byte[][] { leafDer });
+            TlsClient c3 = new TlsClient(s3, s3.clientOut, HOST, rootDer);
+            try {
+                c3.handshake();
+                throw new RuntimeException("FAIL: an all-zero seed unlocked the gate");
+            } catch (TlsException e) {
+                check(e.getMessage().indexOf("no usable entropy") >= 0,
+                        "32 zero bytes do not count as a device secret");
+            }
+        } finally {
+            Entropy.setStirModeForTests(Entropy.STIR_MODE_REAL);
+        }
+    }
+
+    /**
+     * REGRESSION (second audit, finding 4). A successful handshake is where the
+     * most real entropy this app ever sees has just been gathered, so the seed
+     * carried into the next launch must be rewritten there. It used to be written
+     * once, ~30ms into startup, and never again -- so a session's whole harvest
+     * was discarded at exit.
+     */
+    static void entropySeedRollover() throws Exception {
+        CaptureStore cap = new CaptureStore();
+        Entropy.setSeedStore(cap);
+        try {
+            Server s = new Server(new byte[][] { leafDer });
+            TlsClient c = new TlsClient(s, s.clientOut, HOST, rootDer);
+            c.handshake();
+            check(cap.calls == 1, "a successful handshake rewrites the persisted seed");
+            check(cap.last != null && cap.last.length == Entropy.SEED_LEN,
+                    "the rewritten seed is Entropy.SEED_LEN bytes");
+            byte[] first = cap.last;
+            c.close();
+            check(cap.calls == 1, "closing does not write again (once per handshake)");
+
+            Server s2 = new Server(new byte[][] { leafDer });
+            TlsClient c2 = new TlsClient(s2, s2.clientOut, HOST, rootDer);
+            c2.handshake();
+            check(cap.calls == 2 && !eq(first, cap.last),
+                    "the next handshake writes a different seed");
+            c2.close();
+
+            // A failed handshake must not write one: there is nothing to carry
+            // forward, and the write is the last thing after done = true.
+            int before = cap.calls;
+            Server bad = new Server(new byte[][] { leafDer });
+            bad.corruptFinished = true;
+            TlsClient c3 = new TlsClient(bad, bad.clientOut, HOST, rootDer);
+            try {
+                c3.handshake();
+                throw new RuntimeException("FAIL: forged Finished accepted");
+            } catch (TlsException e) {
+                check(cap.calls == before, "a failed handshake does not roll the seed");
+            }
+        } finally {
+            Entropy.setSeedStore(null);
+        }
+    }
+
     // ---- 6. use before / after the handshake -------------------------------
 
     static void lifecycle() throws Exception {
@@ -888,6 +1080,9 @@ public final class TestTlsClient {
         pkcs1();
         fullHandshake();
         protocolErrors();
+        entropyOrdering();
+        entropyFailClosed();
+        entropySeedRollover();
         lifecycle();
         System.out.println("ALL PASS " + n);
     }
