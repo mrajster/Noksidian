@@ -36,6 +36,41 @@ public final class Ui {
 }
 ```
 
+## nok.ui.EmojiText  (shared emoji page cache + single-line emoji renderer)
+
+```java
+public final class EmojiText {
+    public static Image page(int n);                             // decoded strip page n, or null
+    public static int width(String s, Font f);                  // px width, emoji = 18 each
+    public static void drawClipped(Graphics g, String s, Font f, int x, int y, int maxW);
+}
+```
+
+Static-only. The one place emoji strip pages live and the one API for painting a SINGLE line of
+emoji-aware text (a file-list row, any label). Imports `javax.microedition.lcdui.*`; the only
+compile gate is `build.sh` (not `test.sh`, which is nok.core-only).
+
+- **`page(n)`** — the 8-page LRU (cap `PAGE_CAP`, `Hashtable` Integer→Image + `Vector` order)
+  hoisted VERBATIM out of the Viewer. `Image.createImage("/emoji/pN.png")` caught for IOException
+  (blank box) and OutOfMemoryError (clear the whole cache, retry once, else blank). Least-recently-
+  USED evicted, touched on each hit. **Cache ownership moved:** the budget is now **app-wide** —
+  the Viewer (`drawEmoji`/`scaledEmoji`) and file-list rows share these 8 pages, ~256KB decoded
+  total, not one budget each. Note-/screen-INDEPENDENT so nothing clears it. Paint-thread only
+  (Viewer + themed lists all paint on the LCDUI thread), so no synchronization.
+- **`width(s, f)`** — px width of `s` on one line: each drawn emoji = 18 (`Emoji.match` glyph,
+  16px art + 1px inset a side), INVISIBLE units = 0, every other run measured with `f`
+  (`substringWidth`, no substring cut). Allocation-free (`match`/`maybe` allocate nothing). No-pack
+  mode: exactly `f.stringWidth(Ui.plain(s))`.
+- **`drawClipped(g, s, f, x, y, maxW)`** — paints one line at `(x, y)` with the CALLER's
+  already-set font+color, `TOP|LEFT`. Text runs via `drawSubstring`, glyphs via
+  `drawRegion(page, slot*16, 0, 16, 16, 0, penX+1, gy, TOP|LEFT)` where `gy = y + (f.getHeight()-16)/2`
+  clamped `>= y-3` (a 16px glyph stays inside a small-font fh+6 row). INVISIBLE units draw nothing;
+  a null page leaves an 18px blank (never a crash). When the next drawn piece plus a trailing `..`
+  would overrun `maxW`, it stops and draws `..` — the same marker and edges as `Ui.clip` (including
+  marker-does-not-fit → draw nothing). Re-walks the string each repaint, allocation-free, exactly as
+  `Ui.clip` re-measures. No-pack mode: exactly `g.drawString(Ui.clip(s, f, maxW), x, y, TOP|LEFT)`,
+  so a pack-less build is pixel-identical to the pre-pack lists.
+
 ## nok.ui.UiScreen  (abstract base — title bar + body + soft-key bar)
 
 ```java
@@ -280,29 +315,35 @@ counter descending, so untouched characters keep the built-in order.
   upscale (`scaledEmoji`, keyed `"E|"+glyph+"|"+factor` in the shared `glyphCache`, so evicted
   on `setNote` like scaled text runs). The glyph paints at `x + 1`; a page/upscale that fails
   to load leaves the box blank (never a crash, never a fallback glyph).
-- **Where emoji render:** ONLY in `flowText`, the single place span text becomes words — so
-  paragraphs, headings, quotes, callouts, list items (bullet/task/numbered) and inline code
-  chips get color emoji. `flowText` gates each position with `Emoji.maybe` then acts on
+- **Where emoji render:** ONLY within the Viewer's markdown flow (`flowText`), the single
+  place span text becomes words — so paragraphs, headings, quotes, callouts, list items
+  (bullet/task/numbered) and inline code chips get color emoji. `flowText` gates each
+  position with `Emoji.maybe` then acts on
   `Emoji.match`: a glyph hit flushes the pending text as a word (existing `flowWord` path,
   leading/paint-lead-space semantics preserved) then emits an unbreakable emoji via `flowEmoji`;
   an `INVISIBLE` result consumes its units and draws nothing (zero-width joiners, variation
   selectors, unknown astral pairs, unsupported symbols vanish instead of drawing tofu); a `0`
   leaves the char in the text run exactly as before. In no-emoji mode (`index.bin` missing or
   corrupt) `match` returns 0 for everything, so text flows byte-for-byte as the prior release.
-- **Still strip (unchanged):** table cells (`cellRuns` → `Ui.plain`), the Library and any other
-  `Ui.plain`/`Ui.clip` caller, and fenced CODE blocks (raw text) — none reach `flowText`, so all
-  keep dropping emoji as they did before this feature.
+- **File-list ROWS render glyphs:** the Library, `UiList`, and `VaultPicker` row painters draw
+  their labels through `EmojiText.drawClipped`, so emoji in file/folder names now show as inline
+  color glyphs (degrading to `Ui.clip` plain stripping, pixel-identical to before, when the pack
+  is absent).
+- **Still strip (unchanged):** table cells (`cellRuns` → `Ui.plain`), fenced CODE blocks (raw
+  text), the Library status/breadcrumb line and find bar, soft-key labels, dialog titles, the
+  Viewer title, the Editor, and every other `Ui.plain`/`Ui.clip` caller — none reach `flowText`
+  or `drawClipped`, so all keep dropping emoji as they did before this feature.
 - **`flowEmoji` wrap semantics:** the box is `16*factor` tall and `16*factor + 2` wide (1 device
   px breathing room each side, glyph at `x+1`); it wraps to a new line exactly like a word that
   does not fit (leading space width if a space preceded it, `flowNewline` when it would overrun
   `flRight`), bumps `flH` to at least `16*factor`, and registers a link hit box when inside a
   link span. `DrawItem.h` stays `16*factor` (not the line max) — the E71 body font is 15-19px so
   the optical mismatch is nil and the line still grows via `flH`.
-- **Page cache:** `pageCache` (`Hashtable` Integer→Image) + `pageOrder` (`Vector` LRU) bounded to
-  **8 pages** (~256KB decoded). Note-INDEPENDENT — a page is a slice of the bundled pack, not of
-  any note — so `setNote` does NOT clear it. `Image.createImage("/emoji/pN.png")` is caught for
-  IOException (permanent blank) and OutOfMemoryError (clear the whole cache, retry once, else
-  blank for this paint pass). Paint-thread only; least-recently-USED evicted, touched on each draw.
+- **Page cache:** owned by `nok.ui.EmojiText` (see its section), not the Viewer — `drawEmoji`
+  and `scaledEmoji` call `EmojiText.page(pageNo)`. The 8-page LRU (~256KB decoded) is now
+  **app-wide**: the Viewer's word flow and every emoji file-list row draw from the one budget.
+  Note-INDEPENDENT — a page is a slice of the bundled pack, not of any note — so `setNote` does
+  NOT clear it. Paint-thread only; least-recently-USED evicted, touched on each draw.
 - **Packaging:** `build.sh` copies `res/emoji` (124 strip PNGs `p0..p123` + `index.bin`) to the
   jar root as `/emoji/*` after the icon. Adds ~630KB; the shipped jar is ~647KB (hard cap 1MB).
 

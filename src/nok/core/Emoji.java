@@ -162,6 +162,21 @@ public final class Emoji {
         return classifyUndrawable(s, i);
     }
 
+    /**
+     * True iff the glyph pack loaded (index.bin present and well-formed), so a
+     * caller can branch once between the real emoji renderer and a plain-text
+     * fallback instead of probing geometry. Forces the one-shot lazy load like
+     * every other accessor, then reports the same permanent flag the no-emoji
+     * mode leaves false: the UI layer (nok.ui.EmojiText) reads it so a pack-less
+     * build renders lists exactly as the pre-pack release did.
+     */
+    public static boolean available() {
+        if (!tried) {
+            ensureLoaded();
+        }
+        return ready;
+    }
+
     /** glyph pixel size (square); 0 in no-emoji mode. */
     public static int glyphPx() {
         if (!tried) {

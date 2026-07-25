@@ -464,10 +464,13 @@ wherever inline text flows: paragraphs, headings, quotes, callouts, list items, 
 code. At a larger [Font size](user-guide.md#look-and-feel) they upscale nearest-neighbor
 along with the surrounding text, same as everything else at that zoom.
 
-Three places still strip emoji to nothing, unchanged from before this feature: fenced
-[code blocks](#code-blocks) (raw text, never rendered), [table](#tables) cells, and
-list/library chrome — the Library's file list, dialog titles, and similar UI text outside
-the rendered note itself.
+Two places still strip emoji to nothing, unchanged from before this feature: fenced
+[code blocks](#code-blocks) (raw text, never rendered) and [table](#tables) cells. File
+and folder names in list rows — the Library's file list, wikilink pickers, the vault
+picker — now render the same color glyphs, still 16x16 px, truncating with `..` like any
+long name that doesn't fit. Everything else around those lists still shows emoji as plain
+text: screen titles, the status/breadcrumb line, the find bar, softkeys, menus, dialogs,
+and Settings rows.
 
 ---
 

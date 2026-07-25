@@ -120,12 +120,6 @@ public final class Viewer extends Canvas {
     private static final String THUMB_DIR = "noksidian/thumbs/";
     /** Height of the self-drawn soft-key bar at the bottom. */
     private static final int SOFTH = 18;
-    /**
-     * Max decoded emoji strip pages held resident at once. Each page is one
-     * 512x16 PNG (~32KB decoded), so 8 caps the pack's paint-time footprint at
-     * ~256KB regardless of how many distinct emoji a note uses. LRU-evicted.
-     */
-    private static final int PAGE_CAP = 8;
 
     /**
      * Owning MIDlet: the route to file reads (m.readBytes, m.files), the note
@@ -182,16 +176,6 @@ public final class Viewer extends Canvas {
     private final Hashtable imgCache;
     /** Scaled text-run images, keyed text|face|style|size|color|bg|factor. */
     private final Hashtable glyphCache;
-    /**
-     * Decoded emoji strip pages, keyed Integer(pageNo) -> Image, bounded to
-     * PAGE_CAP. Unlike imgCache/glyphCache this is note-INDEPENDENT (a page is
-     * a slice of the bundled pack, not of any note), so setNote does NOT clear
-     * it - the pages a note needs are almost always already resident from the
-     * previous note. Touched (LRU) only on the paint thread via emojiPage.
-     */
-    private final Hashtable pageCache;
-    /** LRU order for pageCache: element 0 is least-recently-used. */
-    private final Vector pageOrder;
 
     private int scrollY;
     private int scrollX;      // horizontal pan, for content wider than the screen
@@ -266,8 +250,6 @@ public final class Viewer extends Canvas {
         allLinks = new Vector();
         imgCache = new Hashtable();
         glyphCache = new Hashtable();
-        pageCache = new Hashtable();
-        pageOrder = new Vector();
     }
 
     /** Parses + lays out the note, resets scroll, repaints. */
@@ -1913,7 +1895,7 @@ public final class Viewer extends Canvas {
             }
             return;
         }
-        Image page = emojiPage(Emoji.pageOf(it.glyph));
+        Image page = EmojiText.page(Emoji.pageOf(it.glyph));
         if (page == null) {
             return;
         }
@@ -1921,66 +1903,6 @@ public final class Viewer extends Canvas {
         // 0 == Sprite.TRANS_NONE; no import needed for the one literal.
         g.drawRegion(page, slot * 16, 0, 16, 16, 0, gx, gy,
                 Graphics.TOP | Graphics.LEFT);
-    }
-
-    /**
-     * Returns the decoded strip page n from the LRU cache, loading and
-     * inserting it (evicting the least-recently-used page past PAGE_CAP) on a
-     * miss. Null when the page could not be loaded, which the caller treats as
-     * a blank glyph box. Paint-thread only, so no synchronization.
-     */
-    private Image emojiPage(int n) {
-        Integer key = new Integer(n);
-        Object c = pageCache.get(key);
-        if (c != null) {
-            touchPage(key);
-            return (Image) c;
-        }
-        Image img = loadPage(n);
-        if (img == null) {
-            return null;
-        }
-        if (pageCache.size() >= PAGE_CAP && !pageOrder.isEmpty()) {
-            Object lru = pageOrder.elementAt(0);
-            pageOrder.removeElementAt(0);
-            pageCache.remove(lru);
-        }
-        pageCache.put(key, img);
-        pageOrder.addElement(key);
-        return img;
-    }
-
-    /** Moves key to the most-recently-used end (linear scan, <= 8 entries). */
-    private void touchPage(Object key) {
-        for (int i = 0; i < pageOrder.size(); i++) {
-            if (pageOrder.elementAt(i).equals(key)) {
-                pageOrder.removeElementAt(i);
-                break;
-            }
-        }
-        pageOrder.addElement(key);
-    }
-
-    /**
-     * Decodes strip page n from the jar. IOException (missing/corrupt entry) is
-     * a permanent blank. OutOfMemoryError is recoverable once: drop every
-     * resident page to reclaim ~256KB and retry; if it still fails, give up for
-     * this paint pass (the glyph box stays blank, no crash).
-     */
-    private Image loadPage(int n) {
-        try {
-            return Image.createImage("/emoji/p" + n + ".png");
-        } catch (IOException e) {
-            return null;
-        } catch (OutOfMemoryError oom) {
-            pageCache.clear();
-            pageOrder.removeAllElements();
-            try {
-                return Image.createImage("/emoji/p" + n + ".png");
-            } catch (Throwable t) {
-                return null;
-            }
-        }
     }
 
     /**
@@ -1999,7 +1921,7 @@ public final class Viewer extends Canvas {
         if (c != null) {
             return (Image) c;
         }
-        Image page = emojiPage(Emoji.pageOf(glyph));
+        Image page = EmojiText.page(Emoji.pageOf(glyph));
         if (page == null) {
             return null;
         }

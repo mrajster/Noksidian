@@ -317,8 +317,8 @@ public final class Library extends UiScreen
             g.setFont(f);
             g.setColor(fg);
             String lab = (String) labs.elementAt(i);
-            g.drawString(Ui.clip(lab, f, listW - (textX - cx) - 2), textX,
-                    ry + 2, Graphics.TOP | Graphics.LEFT);
+            EmojiText.drawClipped(g, lab, f, textX, ry + 2,
+                    listW - (textX - cx) - 2);
         }
         if (n == 0) {
             g.setFont(f);

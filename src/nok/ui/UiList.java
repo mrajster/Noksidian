@@ -197,13 +197,15 @@ public final class UiList extends UiScreen implements UiMenuOwner {
                     seld ? Theme.accent : Theme.dimText);
             g.setColor(fg);
             String lab = (String) labels.elementAt(i);
-            // Ui.clip both strips glyphs the E71 font cannot draw (emoji in
-            // file names) and truncates to the remaining pixel width with a
-            // trailing ".."; lcdui measures but never truncates for you, so
-            // this has to be redone for every row on every repaint.
+            // EmojiText.drawClipped paints emoji in file names as inline color
+            // glyphs (the E71 font can only draw them as tofu) and truncates to
+            // the remaining pixel width with a trailing ".."; with no glyph pack
+            // it degrades to Ui.clip's plain stripping, pixel-identical to the
+            // pre-pack rows. lcdui measures but never truncates for you, so this
+            // re-walks the label for every row on every repaint.
             int ty = ry + (rowH - fh) / 2;
-            g.drawString(Ui.clip(lab, f, listW - (textX - cx) - 2), textX,
-                    ty, Graphics.TOP | Graphics.LEFT);
+            EmojiText.drawClipped(g, lab, f, textX, ty,
+                    listW - (textX - cx) - 2);
         }
         if (overflow) {
             drawScroll(g, cx + cw - 5, cy, ch, total, ch, scroll);
