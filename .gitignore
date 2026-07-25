@@ -26,3 +26,9 @@ __pycache__/
 # comparison; not ours to redistribute.
 /jt2.jar
 .superpowers/
+tools/socket-probe/build/
+tools/socket-probe/dist/
+tools/tls-probe/build/
+tools/tls-probe/dist/
+tools/http-probe/build/
+tools/http-probe/dist/
