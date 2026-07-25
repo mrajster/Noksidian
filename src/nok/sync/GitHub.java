@@ -5,6 +5,7 @@ import java.util.Hashtable;
 import java.util.Vector;
 
 import nok.core.Base64;
+import nok.core.Fallback;
 import nok.core.Json;
 import nok.core.Path;
 import nok.core.Utf8;
@@ -62,11 +63,35 @@ import nok.sys.HttpResp;
  * component of the configured URL - the bridge's optional "--secret WORD"
  * mode expects every request to arrive under /WORD/.
  *
+ * Config "gh.direct" = "1" adds a second way out: send() then tries
+ * api.github.com over the app's own TLS 1.2 client (Http.requestDirect)
+ * first, and drops back to the configured bridge on any failure whatsoever.
+ * The bridge is the default, is never removed, and IS the fallback - a user
+ * who leaves gh.direct off (the default) sees no change at all, and a user
+ * who turns it on cannot end up worse off than before. That is why every
+ * request in this class goes through send(): the try/fall-back decision
+ * exists once, in nok.core.Fallback, rather than once per endpoint.
+ *
+ * The URL split follows from that. Endpoints below build a PATH
+ * ("/repos/o/r/..."); send() prefixes whichever base the chosen transport
+ * needs. Only the bridge base carries a possible path component (the
+ * "--secret WORD" prefix), which is exactly why the direct base is a fixed
+ * constant and not apiBase().
+ *
  * Error strings are user-facing. Sync does not match on them, it prints them
  * verbatim in the status line, so they are worded for a phone screen ("repo
  * too large", "conflict: <path>") rather than for a log file.
  */
 public final class GitHub {
+
+    /**
+     * Base for the direct-TLS path. Deliberately a constant rather than
+     * apiBase(): the direct transport pins GitHub's certificate chain, so
+     * pointing it at an Enterprise host or at the bridge could only ever fail
+     * the handshake. An Enterprise user leaves gh.direct off and keeps the
+     * bridge, which is the default anyway.
+     */
+    private static final String DIRECT_BASE = "https://api.github.com";
 
     public GitHub() {
     }
@@ -117,9 +142,9 @@ public final class GitHub {
      * fine here, since Sync re-reconciles from scratch each pass anyway.
      */
     public Vector listTree() throws IOException {
-        String url = repoUrl() + "/git/trees/" + Path.urlEncodePath(branch())
+        String path = repoPath() + "/git/trees/" + Path.urlEncodePath(branch())
                 + "?recursive=1";
-        HttpResp r = Http.request("GET", url, baseHeaders(), null);
+        HttpResp r = send("GET", path, baseHeaders(), null);
         // 404 is intercepted before the generic path because GitHub answers it
         // for several different mistakes - wrong owner/repo, wrong branch, and
         // a private repo whose token lacks the scope to see it - and its own
@@ -180,8 +205,8 @@ public final class GitHub {
         // size live at once in a ~2MB heap.
         // The sha is a hex string straight from listTree, so it needs no
         // encoding; anything else would be a caller bug, not user input.
-        String url = repoUrl() + "/git/blobs/" + sha;
-        HttpResp r = Http.request("GET", url, baseHeaders(), null);
+        String path = repoPath() + "/git/blobs/" + sha;
+        HttpResp r = send("GET", path, baseHeaders(), null);
         if (!ok2xx(r.code)) {
             throw httpError(r);
         }
@@ -246,7 +271,7 @@ public final class GitHub {
         }
         Hashtable h = baseHeaders();
         h.put("Content-Type", "application/json");
-        HttpResp r = Http.request("PUT", contentsUrl(path), h, utf8(Json.write(body)));
+        HttpResp r = send("PUT", contentsPath(path), h, utf8(Json.write(body)));
         // Both codes are collapsed into "the branch moved under our feet",
         // since a stale or missing sha can surface as either. Throwing leaves
         // the local file untouched and aborts the pass, so the next pass
@@ -277,7 +302,7 @@ public final class GitHub {
         body.put("branch", branch());
         Hashtable h = baseHeaders();
         h.put("Content-Type", "application/json");
-        HttpResp r = Http.request("DELETE", contentsUrl(path), h, utf8(Json.write(body)));
+        HttpResp r = send("DELETE", contentsPath(path), h, utf8(Json.write(body)));
         if (!ok2xx(r.code)) {
             throw httpError(r);
         }
@@ -292,8 +317,8 @@ public final class GitHub {
             return "not configured (owner, repo and token required)";
         }
         try {
-            String url = repoUrl() + "/branches/" + Path.urlEncodePath(branch());
-            HttpResp r = Http.request("GET", url, baseHeaders(), null);
+            String path = repoPath() + "/branches/" + Path.urlEncodePath(branch());
+            HttpResp r = send("GET", path, baseHeaders(), null);
             if (ok2xx(r.code)) {
                 return null;
             }
@@ -336,12 +361,53 @@ public final class GitHub {
         return Config.get("gh.token", "").trim();
     }
 
-    private String repoUrl() {
-        return apiBase() + "/repos/" + owner() + "/" + repo();
+    // Paths, not URLs: send() owns the base, because which base applies
+    // depends on which transport ends up carrying the request.
+    private String repoPath() {
+        return "/repos/" + owner() + "/" + repo();
     }
 
-    private String contentsUrl(String path) {
-        return repoUrl() + "/contents/" + Path.urlEncodePath(Path.normalize(path));
+    private String contentsPath(String path) {
+        return repoPath() + "/contents/" + Path.urlEncodePath(Path.normalize(path));
+    }
+
+    /** True when the user has opted into the direct-TLS transport. */
+    private static boolean directEnabled() {
+        // Read per request like every other setting here, so the Settings
+        // toggle takes effect on the very next call with no restart.
+        return Config.get("gh.direct", "0").equals("1");
+    }
+
+    /**
+     * THE seam. Every request in this class goes through here, which is what
+     * makes the direct/bridge decision exist exactly once - a second copy of
+     * it that forgot to fall back would be a silent way to break sync for
+     * someone whose bridge was fine.
+     *
+     * path is everything after the base ("/repos/o/r/..."), already encoded.
+     * The two legs differ only in which base they prefix and which transport
+     * they use; nok.core.Fallback decides between them and owns the wide
+     * catch that guarantees a failed direct attempt still reaches the bridge.
+     */
+    private HttpResp send(String method, String path, Hashtable headers, byte[] body)
+            throws IOException {
+        // Snapshotted into finals because a Java 1.3 inner class can only
+        // capture finals. The Leg is stateless and per-call, so nothing here
+        // is shared between Sync's worker and the UI thread.
+        final String fMethod = method;
+        final String fPath = path;
+        final Hashtable fHeaders = headers;
+        final byte[] fBody = body;
+        Object r = Fallback.run(directEnabled(), new Fallback.Leg() {
+            public Object run(boolean direct) throws IOException {
+                if (direct) {
+                    return Http.requestDirect(fMethod, DIRECT_BASE + fPath, fHeaders, fBody);
+                }
+                // The bridge path, byte for byte what it always was.
+                return Http.request(fMethod, apiBase() + fPath, fHeaders, fBody);
+            }
+        });
+        return (HttpResp) r;
     }
 
     private Hashtable baseHeaders() {

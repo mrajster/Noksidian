@@ -10,6 +10,8 @@ import java.util.Hashtable;
 import javax.microedition.io.Connector;
 import javax.microedition.io.HttpConnection;
 
+import nok.core.Utf8;
+
 /**
  * Blocking HTTP engine on top of javax.microedition.io.HttpConnection.
  * Always sends "User-Agent: Noksidian/1.0" and "Connection: close".
@@ -32,6 +34,16 @@ import javax.microedition.io.HttpConnection;
  * (tools/ghproxy.py) over plain http. See docs/troubleshooting.md, "Nothing
  * syncs at all (it's TLS)".
  *
+ * requestDirect() is the second, opt-in way out (Config "gh.direct"): it
+ * bypasses javax.microedition.io entirely and speaks HTTP/1.1 down a
+ * nok.sys.TlsSocket, i.e. the app's own TLS 1.2 client. That buys a bridgeless
+ * setup at the price of doing by hand everything HttpConnection was doing for
+ * us - request framing, the status line, the header block, chunked
+ * de-framing - which is what onceDirect() and its helpers below are. The two
+ * transports share the redirect loop, the header whitelist and the body
+ * readers, so a response looks identical to callers whichever one produced it.
+ * The bridge remains the default and the fallback; see nok.core.Fallback.
+ *
  * Threading: every method here BLOCKS - on DNS, on the handshake, and
  * potentially on a MIDP "allow network access?" permission prompt that only
  * resolves when the user answers. Calling this from the MIDP event thread
@@ -52,6 +64,31 @@ public final class Http {
      */
     private static final int MAX_REDIRECTS = 3;
 
+    /**
+     * Ceiling on a body allocated up front from a declared length
+     * (Content-Length, or a chunk header on the direct path). It guards that
+     * single allocation against a bogus or hostile number - it is NOT a
+     * heap-safety limit, since 16MB is already far past the ~2MB heap; what
+     * keeps this safe in practice is that notes and blobs are small.
+     */
+    private static final int MAX_DECLARED_BODY = 16777216;
+
+    /**
+     * Ceilings on a response header block, for the direct path only (the MIDP
+     * stack enforces its own on the bridge path). A server that never sends
+     * the blank line terminating the block would otherwise grow a
+     * StringBuffer until the heap is gone.
+     *
+     * Sized well above what GitHub actually sends - around 30 headers and
+     * ~2KB, the bulk of it one long access-control-expose-headers list -
+     * because tripping one of these is not a hard error but a fallback to the
+     * bridge, and a limit set too close to reality would quietly turn the
+     * direct transport into dead weight that fails on every single request.
+     */
+    private static final int MAX_LINE = 8192;
+    private static final int MAX_HEADER_BLOCK = 32768;
+    private static final int MAX_HEADERS = 100;
+
     private Http() {
     }
 
@@ -64,6 +101,38 @@ public final class Http {
      */
     public static HttpResp request(String method, String url, Hashtable headers, byte[] body)
             throws IOException {
+        return exchange(method, url, headers, body, false);
+    }
+
+    /**
+     * As {@link #request}, but over nok.sys.TlsSocket - the app's own TLS 1.2
+     * client - instead of javax.microedition.io. The url MUST be https://;
+     * anything else throws rather than silently downgrading, because the
+     * whole point of this path is that the connection is verified against the
+     * pinned root in /tls/usertrust-rsa-root.der.
+     *
+     * Opt-in and never load-bearing: every caller is expected to fall back to
+     * {@link #request} over the configured bridge when this throws, which it
+     * will do for an unreachable host, a chain that does not verify, a cipher
+     * GitHub has stopped offering, or a response this hand-rolled parser
+     * cannot make sense of. See nok.core.Fallback and nok.sync.GitHub.send.
+     */
+    public static HttpResp requestDirect(String method, String url, Hashtable headers,
+            byte[] body) throws IOException {
+        return exchange(method, url, headers, body, true);
+    }
+
+    // ------------------------------------------------------------------
+    // shared request path
+
+    /**
+     * The redirect loop, shared by both transports. Only the one line that
+     * performs an exchange differs between them, so redirect policy, the
+     * cross-host credential rule and the hop budget cannot drift apart
+     * depending on which transport a user has switched on.
+     */
+    private static HttpResp exchange(String method, String url, Hashtable headers, byte[] body,
+            boolean direct) throws IOException {
         if (url == null || url.length() == 0) {
             throw new IOException("empty url");
         }
@@ -72,7 +141,8 @@ public final class Http {
         int hops = 0;
         boolean isGet = m.equals("GET");
         while (true) {
-            HttpResp r = once(m, cur, headers, body);
+            HttpResp r = direct ? onceDirect(m, cur, headers, body)
+                    : once(m, cur, headers, body);
             if (isGet && hops < MAX_REDIRECTS && isRedirect(r.code)) {
                 String loc = (String) r.headers.get("location");
                 if (loc != null && loc.length() > 0) {
@@ -226,15 +296,12 @@ public final class Http {
                 try {
                     long len = hc.getLength();
                     // A known length lets us allocate the array once at the
-                    // exact size instead of growing a buffer. The 16MB ceiling
-                    // only guards that single up-front allocation against a
-                    // bogus or hostile header - it is NOT a heap-safety limit,
-                    // since 16MB is already far past the ~2MB heap; what keeps
-                    // this safe in practice is that notes and blobs are small.
+                    // exact size instead of growing a buffer; MAX_DECLARED_BODY
+                    // guards that single up-front allocation (see the constant).
                     // getLength() returns -1 whenever the length is unknown
                     // (chunked responses), so readAll() is a normal path here,
                     // not an exotic one.
-                    if (len >= 0 && len <= 16777216L) {
+                    if (len >= 0 && len <= MAX_DECLARED_BODY) {
                         r.body = readN(in, (int) len);
                     } else {
                         r.body = readAll(in);
@@ -341,6 +408,411 @@ public final class Http {
         } catch (Throwable t) {
             // header not available; skip
         }
+    }
+
+    // ------------------------------------------------------------------
+    // direct transport: HTTP/1.1 by hand over nok.sys.TlsSocket
+
+    /**
+     * One exchange over the app's own TLS client, no redirect handling. The
+     * shape mirrors once() deliberately - same argument list, same HttpResp,
+     * same "non-2xx is not an error" rule - so exchange() can pick either.
+     *
+     * Everything HttpConnection used to do is done explicitly here, and every
+     * failure mode of that hand work (a status line that is not one, a chunk
+     * header that is not hex, a header block with no end) is an IOException,
+     * because the caller's answer to all of them is the same: fall back to the
+     * bridge. Nothing is retried at this level.
+     */
+    private static HttpResp onceDirect(String method, String url, Hashtable headers, byte[] body)
+            throws IOException {
+        int scheme = url.indexOf("://");
+        // https only, and not as a formality: TlsSocket verifies the chain
+        // against the pinned root, so accepting an http:// url here would be
+        // a silent downgrade of the one property this transport exists for.
+        // A redirect that leaves https therefore lands as an exception and
+        // the caller falls back to the bridge, which is the right outcome.
+        if (scheme < 0 || !url.substring(0, scheme).toLowerCase().equals("https")) {
+            throw new IOException("direct: not an https url: " + url);
+        }
+        // Reuses the same authority parser the redirect logic compares hosts
+        // with, so "same host" there and "who we connect to" here can never
+        // disagree. It yields host[:port], lowercased.
+        String auth = authority(url);
+        String host = auth;
+        int port = 443;
+        int colon = auth.indexOf(':');
+        if (colon >= 0) {
+            host = auth.substring(0, colon);
+            try {
+                port = Integer.parseInt(auth.substring(colon + 1).trim());
+            } catch (NumberFormatException e) {
+                throw new IOException("direct: bad port in " + url);
+            }
+        }
+        if (host.length() == 0 || port < 1 || port > 65535) {
+            throw new IOException("direct: bad authority in " + url);
+        }
+        // Built before the socket is opened: a malformed header (see the CR/LF
+        // guard in buildRequest) then costs nothing instead of a handshake.
+        byte[] head = buildRequest(method, requestTarget(url), auth, headers, body);
+        TlsSocket s = null;
+        try {
+            s = new TlsSocket(host, port);
+            OutputStream out = s.out();
+            out.write(head);
+            if (body != null && body.length > 0) {
+                out.write(body);
+            }
+            // One flush, not one per write: TlsSocket emits a TLS record per
+            // flush, and splitting a small request across two records is both
+            // wasteful and a well-known way to confuse middleboxes.
+            out.flush();
+            return readResponse(s.in());
+        } finally {
+            // Swallows Throwable for the same reason once()'s finally does:
+            // a close that fails must not replace the real failure, and a
+            // leaked socket handle eventually kills all further networking.
+            if (s != null) {
+                try {
+                    s.close();
+                } catch (Throwable t) {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    /**
+     * Serialises the request line and header block. The four framing headers
+     * are written by us and stripped from the caller's table (see reserved):
+     * a second Host or Content-Length is a parsing ambiguity, not an
+     * override, and on the bridge path setRequestProperty collapses them for
+     * us. Nothing in this app sets any of the four anyway.
+     */
+    private static byte[] buildRequest(String method, String target, String hostHeader,
+            Hashtable headers, byte[] body) throws IOException {
+        StringBuffer sb = new StringBuffer(256);
+        sb.append(method).append(' ').append(target).append(" HTTP/1.1\r\n");
+        sb.append("Host: ").append(hostHeader).append("\r\n");
+        // GitHub rejects requests with no User-Agent outright. "close" because
+        // nothing here pools connections - the TlsSocket is torn down after
+        // every exchange - and a server that thinks it is keeping one alive
+        // would stall the read below waiting for an EOF that never comes.
+        sb.append("User-Agent: Noksidian/1.0\r\n");
+        sb.append("Connection: close\r\n");
+        if (body != null) {
+            // Declared rather than chunked: the body is fully in hand, and
+            // chunked request framing would be one more thing to get right.
+            sb.append("Content-Length: ").append(Integer.toString(body.length)).append("\r\n");
+        }
+        if (headers != null) {
+            Enumeration k = headers.keys();
+            while (k.hasMoreElements()) {
+                Object key = k.nextElement();
+                // instanceof guard for the same reason stripAuthorization has
+                // one: Hashtable is untyped on CLDC 1.1.
+                if (!(key instanceof String)) {
+                    continue;
+                }
+                String name = (String) key;
+                Object val = headers.get(name);
+                if (val == null || reserved(name)) {
+                    continue;
+                }
+                String v = val.toString();
+                // Header injection guard. gh.token and the API URL are typed
+                // into Settings fields, so a pasted value carrying a CR or LF
+                // would otherwise inject whole extra request lines into a
+                // request that already carries the user's credentials. The
+                // MIDP stack does this check for us on the bridge path.
+                if (hasCtl(name) || hasCtl(v)) {
+                    throw new IOException("direct: illegal header " + name);
+                }
+                sb.append(name).append(": ").append(v).append("\r\n");
+            }
+        }
+        sb.append("\r\n");
+        // nok.core.Utf8 rather than String.getBytes(): CLDC does not promise
+        // what the default encoding is. Header bytes are ASCII here (paths
+        // arrive percent-encoded from Path.urlEncodePath, tokens are hex), and
+        // UTF-8 is the identity map over ASCII.
+        return Utf8.encode(sb.toString());
+    }
+
+    /** Headers this method writes itself, which the caller must not duplicate. */
+    private static boolean reserved(String name) {
+        return "host".equalsIgnoreCase(name)
+                || "user-agent".equalsIgnoreCase(name)
+                || "connection".equalsIgnoreCase(name)
+                || "content-length".equalsIgnoreCase(name)
+                || "transfer-encoding".equalsIgnoreCase(name);
+    }
+
+    /** True when s carries a control character, i.e. cannot go in a header. */
+    private static boolean hasCtl(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The origin-form request target: everything from the path onwards,
+     * query included. "https://host" with no path at all becomes "/", which
+     * is what HTTP/1.1 requires - an empty target is not a legal request line.
+     */
+    private static String requestTarget(String url) {
+        int scheme = url.indexOf("://");
+        int start = scheme + 3;
+        int slash = url.indexOf('/', start);
+        int q = url.indexOf('?', start);
+        if (slash >= 0 && (q < 0 || slash < q)) {
+            return url.substring(slash);
+        }
+        // "https://host?x=1" is legal and has no path slash; the target still
+        // needs one in front of the query.
+        if (q >= 0) {
+            return "/" + url.substring(q);
+        }
+        return "/";
+    }
+
+    /**
+     * Reads a whole response: status line, header block, body. Fills the same
+     * HttpResp shape once() does, and captures exactly the same whitelisted
+     * headers (see wanted), so a caller cannot tell the transports apart.
+     */
+    private static HttpResp readResponse(InputStream in) throws IOException {
+        HttpResp r = new HttpResp();
+        // [0] transfer-encoding, [1] content-length. Kept out of r.headers
+        // because they are framing for this method only - wanted() does not
+        // whitelist them, and callers have no use for them.
+        String[] framing = new String[2];
+        for (int skips = 0; ; skips++) {
+            String status = readLine(in);
+            if (status == null) {
+                throw new IOException("direct: empty response");
+            }
+            r.code = statusCode(status);
+            // Fresh table per header block so an interim 1xx block cannot
+            // leave its headers behind on the real response.
+            r.headers = new Hashtable();
+            framing[0] = null;
+            framing[1] = null;
+            readHeaders(in, r, framing);
+            // A 1xx is an interim response with its own header block; the real
+            // one follows. Nothing here sends "Expect: 100-continue" so this
+            // should never fire, but an unconsumed interim block would be
+            // parsed as the body. Bounded so a server stuck emitting them
+            // cannot spin this loop forever.
+            if (r.code < 100 || r.code >= 200 || skips >= 3) {
+                break;
+            }
+        }
+        r.body = readBody(in, r.code, framing[0], framing[1]);
+        return r;
+    }
+
+    /** Status code out of "HTTP/1.1 200 OK"; the reason phrase is unused. */
+    private static int statusCode(String statusLine) throws IOException {
+        int sp = statusLine.indexOf(' ');
+        if (sp < 0) {
+            throw new IOException("direct: bad status line '" + clipLine(statusLine) + "'");
+        }
+        int end = statusLine.indexOf(' ', sp + 1);
+        String num = (end < 0) ? statusLine.substring(sp + 1)
+                : statusLine.substring(sp + 1, end);
+        int c;
+        try {
+            c = Integer.parseInt(num.trim());
+        } catch (NumberFormatException e) {
+            throw new IOException("direct: bad status line '" + clipLine(statusLine) + "'");
+        }
+        // Range-checked because a plausible-looking parse of junk (say a
+        // proxy's plain-text error page) would otherwise become an HttpResp
+        // the caller treats as a real answer.
+        if (c < 100 || c > 599) {
+            throw new IOException("direct: bad status code " + c);
+        }
+        return c;
+    }
+
+    /**
+     * Consumes the header block up to and including its blank line, keeping
+     * the whitelisted headers and the two framing ones. Names are lowercased
+     * on the way in, matching once()'s capture convention exactly.
+     */
+    private static void readHeaders(InputStream in, HttpResp r, String[] framing)
+            throws IOException {
+        int total = 0;
+        for (int i = 0; i < MAX_HEADERS; i++) {
+            String line = readLine(in);
+            if (line == null || line.length() == 0) {
+                return; // blank line ends the block; null is a truncated one
+            }
+            total += line.length();
+            if (total > MAX_HEADER_BLOCK) {
+                throw new IOException("direct: header block too large");
+            }
+            int c = line.indexOf(':');
+            // A line with no colon is either an obsolete folded continuation
+            // or junk. Skipped rather than fatal: nothing GitHub sends folds,
+            // and the headers that matter are all present as their own lines.
+            if (c <= 0) {
+                continue;
+            }
+            String name = line.substring(0, c).trim().toLowerCase();
+            String val = line.substring(c + 1).trim();
+            if (wanted(name)) {
+                r.headers.put(name, val);
+            } else if (name.equals("transfer-encoding")) {
+                framing[0] = val.toLowerCase();
+            } else if (name.equals("content-length")) {
+                framing[1] = val;
+            }
+        }
+        throw new IOException("direct: too many response headers");
+    }
+
+    /**
+     * The body, de-framed. GitHub's API answers are chunked far more often
+     * than not, so that branch is the normal one here - on the bridge path
+     * the MIDP stack hid it entirely.
+     */
+    private static byte[] readBody(InputStream in, int code, String transferEncoding,
+            String contentLength) throws IOException {
+        // Statuses defined to carry no body at all. Reading anyway would still
+        // work (Connection: close makes EOF the delimiter) but would spend a
+        // round trip waiting for the FIN on every one of them.
+        if (code == 204 || code == 304 || (code >= 100 && code < 200)) {
+            return new byte[0];
+        }
+        if (transferEncoding != null && transferEncoding.indexOf("chunked") >= 0) {
+            return readChunked(in);
+        }
+        if (contentLength != null) {
+            int n;
+            try {
+                n = Integer.parseInt(contentLength.trim());
+            } catch (NumberFormatException e) {
+                n = -1; // unparseable: fall through to reading until EOF
+            }
+            if (n >= 0 && n <= MAX_DECLARED_BODY) {
+                return readN(in, n);
+            }
+        }
+        // No usable framing header: "Connection: close" makes EOF the
+        // delimiter, which is exactly what readAll assumes.
+        return readAll(in);
+    }
+
+    /**
+     * RFC 7230 chunked de-framing: size line in hex, that many bytes, CRLF,
+     * repeat until a zero-size chunk, then an optional trailer block.
+     */
+    private static byte[] readChunked(InputStream in) throws IOException {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream(4096);
+        // One reusable transfer buffer for the whole body. Reading a chunk
+        // into an array of its own would mean a second full-size copy live
+        // beside the growing ByteArrayOutputStream, and GitHub is free to
+        // send a 1MB blob as one chunk - which on a ~2MB heap is the
+        // difference between working and an OutOfMemoryError.
+        byte[] buf = new byte[4096];
+        int total = 0;
+        while (true) {
+            String line = readLine(in);
+            if (line == null) {
+                throw new IOException("direct: truncated chunked body");
+            }
+            // Chunk extensions (";name=value") are legal and ignorable.
+            int semi = line.indexOf(';');
+            if (semi >= 0) {
+                line = line.substring(0, semi);
+            }
+            line = line.trim();
+            int n;
+            try {
+                n = Integer.parseInt(line, 16);
+            } catch (NumberFormatException e) {
+                throw new IOException("direct: bad chunk size '" + clipLine(line) + "'");
+            }
+            if (n < 0 || n > MAX_DECLARED_BODY) {
+                throw new IOException("direct: bad chunk size " + n);
+            }
+            if (n == 0) {
+                break;
+            }
+            total += n;
+            // Same ceiling applied to the running total: a stream of valid
+            // chunks that simply never ends must not grow the buffer past what
+            // a single declared body would have been allowed to be.
+            if (total > MAX_DECLARED_BODY) {
+                throw new IOException("direct: chunked body too large");
+            }
+            int left = n;
+            while (left > 0) {
+                int want = (left < buf.length) ? left : buf.length;
+                int got = in.read(buf, 0, want);
+                // EOF mid-chunk means the response is truncated. Silently
+                // keeping what arrived would hand the JSON parser a half
+                // object, which reads as a server bug rather than a dropped
+                // connection - so it is fatal, and the caller falls back.
+                if (got < 0) {
+                    throw new IOException("direct: short chunk");
+                }
+                bo.write(buf, 0, got);
+                left -= got;
+            }
+            readLine(in); // the CRLF terminating the chunk data
+        }
+        // Trailer block, discarded: nothing here reads trailers, but they must
+        // be consumed before the stream is closed.
+        String t;
+        do {
+            t = readLine(in);
+        } while (t != null && t.length() > 0);
+        return bo.toByteArray();
+    }
+
+    /**
+     * One CRLF- (or bare-LF-) terminated line, without its terminator; null
+     * at a clean EOF with nothing buffered. Bytes are widened to chars
+     * one-for-one, which is right for the ASCII these lines are made of.
+     *
+     * Byte at a time because there is no pushback available: the body follows
+     * the header block on the very same stream, so reading ahead into a buffer
+     * would have to hand the surplus back. A header block is a couple of KB,
+     * and TlsSocket.in() serves those bytes out of an already-decrypted
+     * record, so the per-call cost is an array index, not a syscall.
+     */
+    private static String readLine(InputStream in) throws IOException {
+        StringBuffer sb = new StringBuffer(64);
+        while (true) {
+            int c = in.read();
+            if (c < 0) {
+                return (sb.length() > 0) ? sb.toString() : null;
+            }
+            if (c == '\n') {
+                int n = sb.length();
+                if (n > 0 && sb.charAt(n - 1) == '\r') {
+                    sb.setLength(n - 1);
+                }
+                return sb.toString();
+            }
+            sb.append((char) (c & 0xff));
+            if (sb.length() > MAX_LINE) {
+                throw new IOException("direct: header line too long");
+            }
+        }
+    }
+
+    /** First 60 chars of a line, for an error message read off a phone screen. */
+    private static String clipLine(String s) {
+        return (s.length() <= 60) ? s : s.substring(0, 60);
     }
 
     // The loop is required because InputStream.read is free to return a short

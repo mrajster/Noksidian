@@ -326,6 +326,17 @@ public final class Settings extends UiScreen
                 INT_VALS, "15"));
         rows.addElement(choiceRow("Conflicts", "sync.strategy", STRAT_LABELS,
                 STRAT_VALS, "both"));
+        // Direct GitHub opens its own section, so the explanation the toggle's
+        // own row has no room for goes on a T_INFO line above it, the same way
+        // the encryption status line introduces the crypt.* rows. Off by
+        // default: the API URL bridge above is the settled path, and this one
+        // rides on the app's own TLS client.
+        Row direct = new Row();
+        direct.type = T_INFO;
+        direct.label = "Direct TLS: no bridge, falls back to it";
+        rows.addElement(direct);
+        rows.addElement(choiceRow("Direct GitHub (beta)", "gh.direct", OFF_ON,
+                VAL_OFF_ON, "0"));
         rows.addElement(choiceRow("Theme", "ui.theme", THEME_LABELS,
                 THEME_VALS, "light"));
         rows.addElement(fontRow());
