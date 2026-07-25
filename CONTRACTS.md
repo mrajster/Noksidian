@@ -399,26 +399,35 @@ the one class in this feature that is not desktop-testable, since it is
 exactly the javax.microedition.io glue the rest of the stack was written to
 avoid.
 
-Proven at three separate layers. The handshake/crypto stack end to end against
-the real server via `test/manual/TlsLive.java` (a plain `java.net.Socket`
-harness standing in for the phone's `SocketConnection`, not part of
-`./test.sh`): a real handshake with `api.github.com` completes and returns
-HTTP 200, and negative controls confirm the trust decision is real — a Let's
-Encrypt chain outside the pin is rejected, and `api.github.com` claimed as
-`evil.example.com` is rejected. `nok.sys.TlsSocket` itself under a real MIDP
-runtime (MicroEmulator, real TCP, the CLDC-preverified classes, the jar
-resource load of the pinned root): a live handshake plus HTTP GET completed in
-322 ms and returned the expected body. **That figure is a MicroEmulator number,
-not a device one — MicroEmulator runs at desktop CPU speed, so it says nothing
-about the E71's 369 MHz ARM11, where the four 4096-bit modular exponentiations
-per handshake are the real cost and have not yet been measured on hardware.**
-And the direct-then-bridge decision itself via `test/TestDirectFallback.java`
-(26 assertions, in `./test.sh`): a successful direct attempt never touches the
-bridge; an `IOException`, a `RuntimeException`, an `Error`, or a null result
-from the direct leg all fall back to the bridge; the bridge's own failure
-still surfaces to the caller untouched; and the decision keeps no state
-between calls — a direct attempt that fails is retried, not permanently
-disabled, on the next request.
+Proven at four separate layers, each covering what the one below it could not
+reach. The handshake/crypto stack end to end against the real server via
+`test/manual/TlsLive.java` (a plain `java.net.Socket` harness standing in for
+the phone's `SocketConnection`, not part of `./test.sh`): a real handshake with
+`api.github.com` completes and returns HTTP 200, and negative controls confirm
+the trust decision is real — a Let's Encrypt chain outside the pin is
+rejected, and `api.github.com` claimed as `evil.example.com` is rejected.
+`nok.sys.TlsSocket` itself under a real MIDP runtime (`tools/tls-probe`,
+MicroEmulator, real TCP, the CLDC-preverified classes, the jar resource load
+of the pinned root): a live handshake plus HTTP GET completed in 322 ms and
+returned the expected body. `Http.requestDirect` — the last link neither the
+desktop suite nor `tools/tls-probe` could reach, since `nok.sys.Http` imports
+`javax.microedition` — proven the same way (`tools/http-probe`, MicroEmulator)
+against the real GitHub releases API: `code: 200  ms: 516  bytes: 6211
+tag_name: v1.5.0`, i.e. HTTP/1.1 request framing and response parsing done by
+hand over TLS, matching this repo's own released tag. **Both emulator figures
+(322 ms, 516 ms) describe MicroEmulator's desktop-speed CPU, not the device —
+they say nothing about the E71's 369 MHz ARM11, where the four 4096-bit
+modular exponentiations per handshake are the real cost and have not yet been
+measured on hardware.** And the direct-then-bridge decision itself via
+`test/TestDirectFallback.java` (26 assertions, in `./test.sh`): a successful
+direct attempt never touches the bridge; an `IOException`, a
+`RuntimeException`, an `Error`, or a null result from the direct leg all fall
+back to the bridge; the bridge's own failure still surfaces to the caller
+untouched; and the decision keeps no state between calls — a direct attempt
+that fails is retried, not permanently disabled, on the next request. Only
+`nok.core.Fallback`'s choice between transports rests on unit tests alone —
+deliberately, since it is the piece that must keep working when everything
+else fails.
 
 **Longevity caveat, load-bearing for this whole section:** RFC 10015 (2026-07)
 deprecates static-RSA key exchange in TLS 1.2 to MUST NOT. GitHub accepts this
@@ -844,7 +853,12 @@ exchange, then `close()` — no pooling, no reuse; a fresh `TlsSocket` (and a fr
 for every single direct API call, unlike the bridge, which pays for exactly one TLS handshake per
 `ghproxy.py` process lifetime, not per request. A jar built without `res/tls` cannot construct one
 at all (the resource load fails before any socket opens), so a build missing that folder simply
-never offers a working direct path — the caller's fallback still applies.
+never offers a working direct path — the caller's fallback still applies. `out()`'s stream
+`close()` only flushes (the connection itself is owned by `TlsSocket.close()`, and an HTTP
+exchange still has a response to read after the request is fully written); `in()`'s stream
+`close()` is a no-op for the same reason. `TlsSocket.close()` itself is idempotent, never
+throws, and does NOT flush `out()` — it is a teardown that also runs on the failure path, so
+callers must flush (or close) the stream they wrote to before calling it.
 
 ---
 
@@ -1037,15 +1051,34 @@ Symbian breaks paste), api url, ChoiceGroup "Auto sync" (On/Off), ChoiceGroup in
 info line ("Direct TLS: no bridge, falls back to it") followed by ChoiceGroup "Direct GitHub
 (beta)" (Off/On, bound to `gh.direct`, default Off).
 Commands: "Save" (Config.set all, alert "Saved", m.back()), "Test" (background thread →
-private `testConnection()` with the ON-SCREEN, possibly-unsaved owner/repo/branch/token/api
-values → alert result — deliberately NOT `new GitHub().test()`, since that reads Config and
-so cannot see an edit the user has not saved yet), "Change vault" (new VaultPicker), "Back".
-**Note:** `testConnection()` always calls `Http.request()` (the bridge/API-URL transport) and
-never consults `gh.direct` or `Http.requestDirect` — so "Test" verifies owner/repo/branch/token
-reachability the same way regardless of the Direct GitHub (beta) toggle, and its result says
-nothing about whether the direct-TLS path itself is working. (`GitHub.test()`, unlike this
-row's handler, DOES route through `send()`/`Fallback` and therefore does respect `gh.direct` —
-it is simply not what the "Test" button calls, since it can only read already-saved Config.)
+private `testConnection(owner,repo,branch,token,api,direct)` with the ON-SCREEN, possibly-unsaved
+field values AND the on-screen `gh.direct` choice → alert result — deliberately NOT
+`new GitHub().test()`, since that reads Config and so cannot see an edit the user has not saved
+yet), "Change vault" (new VaultPicker), "Back".
+
+`testConnection`'s `direct` parameter follows `GitHub.send`'s rule (direct leg first via
+`Http.requestDirect(DIRECT_BASE+path,...)`, `catch (Throwable)`, any throw or non-2xx-from-an-
+exception falls through) but NOT `nok.core.Fallback` itself: `Fallback` collapses both legs into
+one `Object` and drops the direct failure on the floor, which is correct for a real request but
+useless here, where which leg answered (and why the other one did not) IS the result the user
+needs — so the two legs are spelled out in `Settings` instead of reusing `Fallback`. Exact
+outcomes, verdict shared between legs via a private `verdict(HttpResp)` (2xx→null, 401/403/404→
+short reason, else GitHub's own JSON `message` if parseable):
+- `direct` on-screen and it succeeds: `"Success! Connected directly to api.github.com (bridge
+  not used)."` — the bridge leg is never called.
+- `direct` on-screen and it throws (any `Throwable` — a malformed certificate can surface as
+  `ArrayIndexOutOfBoundsException`, a big handshake as `OutOfMemoryError` on a ~2MB heap), but the
+  bridge then succeeds: `"Success, but over the bridge. Direct GitHub failed: <reason>. Turn
+  Direct GitHub off to stop every request trying it first."` — this is the one place a failing
+  direct connection becomes visible to the user at all; every real sync request fails the same
+  way but silently (see `nok.core.Fallback`).
+- `direct` off (on-screen): behavior and message text (`"Success! GitHub connection works."`,
+  the 401/403/404/other mappings) are byte-identical to before this feature existed.
+- Both legs fail: the bridge's error leads (`bridgeErr`), with `" (direct also failed: <reason>)"`
+  appended when direct was attempted — the bridge is what a real request falls back to, so its
+  error is the one the user can act on.
+`reason(Throwable)` renders the failure as the exception's simple class name, plus its message if
+non-empty (an `OutOfMemoryError` carries none).
 
 ## nok.ui.Viewer  (the renderer — be thorough)
 

@@ -204,6 +204,14 @@ serving as the fallback and is never consulted while direct connections are succ
 Nothing else changes: same owner/repo/branch/token, same sync schedule, same conflict
 policy.
 
+**Press Test to check it.** With the toggle on (even before you hit Save), **Test** tries
+the direct connection first. A clean success reads *"Success! Connected directly to
+api.github.com (bridge not used)"*. If direct fails but the bridge still works, Test says
+so plainly — *"Success, but over the bridge. Direct GitHub failed: \<reason\>. Turn Direct
+GitHub off to stop every request trying it first"* — which is the one place a failing
+direct connection becomes visible at all; every real sync pass falls back the same way,
+but silently.
+
 ### What it actually does
 
 Every GitHub API call first tries a direct TLS 1.2 handshake to `api.github.com` using
