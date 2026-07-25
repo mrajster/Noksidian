@@ -86,10 +86,11 @@ setup and the encrypted-vault variant:
 
 ## The TLS catch (read this!)
 
-`api.github.com` requires TLS 1.2+; the E71 speaks TLS 1.0. Two options:
+`api.github.com` requires TLS 1.2+; the E71's own Symbian stack tops out at TLS 1.0, so it
+can never negotiate that connection on its own. Options:
 
-1. **Bridge (recommended)** — run the included TLS bridge on any always-on machine on your
-   LAN (Pi, NAS, PC):
+1. **Bridge (recommended, the default)** — run the included TLS bridge on any always-on
+   machine on your LAN (Pi, NAS, PC):
 
    ```
    python3 tools/ghproxy.py          # listens on :8180, forwards to api.github.com
@@ -98,8 +99,21 @@ setup and the encrypted-vault variant:
    In Noksidian → *Settings* → **API URL** enter `http://<machine-ip>:8180`. Everything else
    is unchanged. ⚠️ The phone↔bridge hop is plain HTTP on your LAN, so use a **fine-grained
    PAT** scoped to just the vault repo, on a network you trust.
-2. Any other TLS-1.2-terminating reverse proxy pointed at `https://api.github.com` works the
-   same way (nginx, Caddy, ...).
+2. **Direct GitHub (beta)** — Noksidian also ships its own built-in TLS 1.2 client for this
+   one connection, so the phone can reach `api.github.com` with no bridge and no second
+   machine at all. It's opt-in (*Settings* → **Direct GitHub (beta)**, off by default) and
+   falls back to your configured bridge automatically the moment it can't complete a
+   request, so turning it on can't leave you worse off. Before relying on it: it has no
+   forward secrecy (its one fixed cipher suite uses static RSA key exchange), every request
+   pays for its own TLS handshake (real seconds of phone-side RSA math, so a large sync pass
+   can be noticeably slower than over the bridge), and it depends on GitHub continuing to
+   accept a cipher suite the IETF now says servers should stop offering (RFC 10015, July
+   2026) — when GitHub eventually drops it, direct connections simply stop working and every
+   request falls back to the bridge with no action needed from you. Details, enabling steps
+   and the full caveat list: [docs/sync.md, "Direct connection
+   (beta)"](docs/sync.md#direct-connection-beta).
+3. Any other TLS-1.2-terminating reverse proxy pointed at `https://api.github.com` works the
+   same way as the bridge (nginx, Caddy, ...).
 
 ## Build
 

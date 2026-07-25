@@ -385,6 +385,363 @@ roughly 86 KB, loaded once and never freed.
 
 ---
 
+## Native TLS 1.2 client (nok.core / nok.core.tls / nok.sys.TlsSocket)
+
+Crypto primitives, a hand-rolled TLS 1.2 handshake for exactly one cipher
+suite, `TLS_RSA_WITH_AES_128_CBC_SHA` (`0x00,0x2F`), and the MIDP socket wiring
+that lets the phone talk to `api.github.com` directly, with no LAN bridge.
+Shipped as an opt-in beta (Config `gh.direct`, default off; Settings ->
+"Direct GitHub (beta)") that falls back to the existing bridge on any failure
+— see `nok.core.Fallback` and `nok.sys.TlsSocket` below for the two halves of
+that story. `nok.core`/`nok.core.tls` are javax-free (compiled against the
+desktop JDK, per the HARD LANGUAGE CONSTRAINTS above); `nok.sys.TlsSocket` is
+the one class in this feature that is not desktop-testable, since it is
+exactly the javax.microedition.io glue the rest of the stack was written to
+avoid.
+
+Proven at three separate layers. The handshake/crypto stack end to end against
+the real server via `test/manual/TlsLive.java` (a plain `java.net.Socket`
+harness standing in for the phone's `SocketConnection`, not part of
+`./test.sh`): a real handshake with `api.github.com` completes and returns
+HTTP 200, and negative controls confirm the trust decision is real — a Let's
+Encrypt chain outside the pin is rejected, and `api.github.com` claimed as
+`evil.example.com` is rejected. `nok.sys.TlsSocket` itself under a real MIDP
+runtime (MicroEmulator, real TCP, the CLDC-preverified classes, the jar
+resource load of the pinned root): a live handshake plus HTTP GET completed in
+322 ms and returned the expected body. **That figure is a MicroEmulator number,
+not a device one — MicroEmulator runs at desktop CPU speed, so it says nothing
+about the E71's 369 MHz ARM11, where the four 4096-bit modular exponentiations
+per handshake are the real cost and have not yet been measured on hardware.**
+And the direct-then-bridge decision itself via `test/TestDirectFallback.java`
+(26 assertions, in `./test.sh`): a successful direct attempt never touches the
+bridge; an `IOException`, a `RuntimeException`, an `Error`, or a null result
+from the direct leg all fall back to the bridge; the bridge's own failure
+still surfaces to the caller untouched; and the decision keeps no state
+between calls — a direct attempt that fails is retried, not permanently
+disabled, on the next request.
+
+**Longevity caveat, load-bearing for this whole section:** RFC 10015 (2026-07)
+deprecates static-RSA key exchange in TLS 1.2 to MUST NOT. GitHub accepts this
+suite today; when it stops, `nok.sys.TlsSocket` simply fails to construct (or
+`TlsClient.handshake()` throws) and `nok.core.Fallback` routes every request
+back to the bridge with no code change needed — that automatic degrade is why
+the bridge is never removed and stays the default.
+
+### nok.core.BigInt  (unsigned big-integer; modular exponentiation only)
+
+```java
+public final class BigInt {
+    public BigInt(byte[] beUnsigned);              // big-endian unsigned magnitude; leading 0x00 dropped
+    public byte[] toBytes(int len);                // big-endian, left-zero-padded/truncated to len
+    public BigInt multiply(BigInt o);               // schoolbook O(n*m)
+    public BigInt mod(BigInt m);                    // m must be nonzero; bit-by-bit shift-and-subtract
+    public BigInt modPow(BigInt exp, BigInt m);     // left-to-right square-and-multiply, reduced every step
+    public int compareTo(BigInt o);                 // -1/0/1
+    public boolean equals(Object o);
+    public int hashCode();
+}
+```
+CLDC 1.1 has no `java.math.BigInteger` — the whole reason this class exists.
+Magnitude is `int[]` base-2^32 limbs, little-endian limb order, never negative
+(RSA never needs a sign). No Montgomery, no Barrett, no Karatsuba: algorithms
+are chosen for being obviously right rather than fast, since a wrong `modPow`
+does not crash, it silently makes a valid certificate look forged or produces
+a premaster the server cannot decrypt. NOT constant-time — unnecessary, since
+every number this class touches (signatures, public moduli/exponents) is
+public, and the one secret in the handshake (the premaster) is only ever the
+*message* of an encryption to a public key. Byte-exactness is pinned by
+differential fuzzing against `java.math.BigInteger` in `test/TestBigInt.java`
+(2000 iterations, up to a 4096-bit modulus).
+
+### nok.core.Sha1 / nok.core.Sha384  (mirror Sha256.java's shape)
+
+```java
+public final class Sha1 {                          // 20-byte digest
+    public Sha1();
+    public void update(byte[] d, int off, int len);
+    public byte[] digest();
+    public static byte[] hash(byte[] data);
+}
+public final class Sha384 {                         // 48-byte digest
+    public Sha384();
+    public void update(byte[] d, int off, int len);
+    public byte[] digest();
+    public static byte[] hash(byte[] data);
+}
+```
+Added for this suite's record MAC (HMAC-SHA1, RFC 5246 6.2.3.2) and the
+`signature_algorithms` extension (Sha1), and because the live GitHub chain
+turned out to need it (Sha384): the captured leaf is `sha256WithRSAEncryption`
+but BOTH Sectigo intermediates are `sha384WithRSAEncryption`, so verifying up
+to the pinned root is impossible on SHA-256 alone. Sha384 is the SHA-512 core
+(64-bit words, 128-byte blocks) with SHA-384's initial state, truncated to the
+first 48 of 64 output bytes; there is no separate Sha512 class because nothing
+else needs one. Same `update`/`digest`/`hash` shape, same buffering style, same
+NOT-reusable-after-`digest()` and NOT-thread-safe rules as `Sha256`. Neither
+touches `Sha256`/`Hmac.sha256` (vault crypto), which are untouched by this work.
+Byte-exact against FIPS 180-4 vectors plus a 500-iteration fuzz against
+`java.security.MessageDigest` in `test/TestSha1.java` / `test/TestSha384.java`.
+
+### nok.core.Hmac  (MODIFIED: sha1 added beside the existing sha256)
+
+```java
+public static byte[] sha1(byte[] key, byte[] msg);  // 20-byte HMAC-SHA1; same construction as sha256()
+```
+Same RFC 2104 shape as `sha256()` (over-length keys folded with `Sha1.hash`,
+same 64-byte block size — SHA-1 and SHA-256 share it), swapped to `Sha1`.
+`sha256()` is untouched. Pinned against RFC 2202 vectors 1-3 plus long-key and
+empty-key edges in `test/TestHmacSha1.java`.
+
+### nok.core.AesCbc  (AES-128, both directions, plus CBC)
+
+```java
+public final class AesCbc {
+    public AesCbc(byte[] key16);                                       // throws IllegalArgumentException if not 16 bytes
+    public void encryptBlock(byte[] in, int inOff, byte[] out, int outOff);
+    public void decryptBlock(byte[] in, int inOff, byte[] out, int outOff);
+    public byte[] encrypt(byte[] iv16, byte[] plain);   // CBC; plain.length must be a multiple of 16; IV NOT prepended
+    public byte[] decrypt(byte[] iv16, byte[] cipher);  // CBC; cipher.length must be a multiple of 16
+}
+```
+Separate from `nok.core.Aes` on purpose — that class is AES-256, encrypt-only,
+and the encrypted-vault format depends on it byte for byte; it is NOT modified
+by this work. `AesCbc` is AES-128 (Nk=4, Nr=10, 44-word schedule) with a real
+inverse cipher (FIPS-197 5.3 InvCipher: InvSubBytes/InvShiftRows fused, then
+InvMixColumns off GF(2^8) tables), since CBC decryption is not self-inverse the
+way the vault's CTR mode is. One key schedule is shared by both directions.
+NOT hardened against side channels (table/S-box lookups are cache-timing
+dependent) — same threat model as `Aes.java`: a lost or synced phone, not code
+running alongside the MIDlet. Pinned against FIPS-197 C.1 and NIST SP 800-38A
+F.2 vectors plus a 500-iteration fuzz against `javax.crypto` in
+`test/TestAesCbc.java`.
+
+### nok.core.Entropy  (hedged entropy pool — CLDC has no SecureRandom)
+
+```java
+public final class Entropy {
+    public static synchronized void feed(long sample);     // mix one observation into the pool
+    public static synchronized void stir(int spins);       // harvest timing jitter over `spins` busy-loop iterations
+    public static synchronized byte[] random(int n);        // n bytes, HMAC-extracted, pool re-absorbs after every block
+    public static synchronized void resetPoolForTests(byte[] pool32);  // TEST-ONLY, never call from production code
+}
+```
+For the one secret a static-RSA handshake has, the 48-byte premaster: MIDP has
+no `SecureRandom`, and a weak RNG here is a documented, repeated real-world
+break (Android 2013, Netscape 1996, VM-snapshot key reuse), not a theoretical
+one. Design: `feed`/`stir` mix observations into a 32-byte pool via
+`SHA-256(pool || data)` (never XOR, which a repeat observation would cancel);
+`random()` extracts each output block as `HMAC-SHA256(pool, counter)` for a
+strictly increasing 64-bit counter and immediately re-absorbs that block back
+into the pool, so past output cannot be inverted to predict future output and
+the pool advances forward on every call. **Honest caveat: `stir()`'s timing
+jitter is a weak source** — CLDC exposes no clock finer than
+`currentTimeMillis()`, and research on comparable embedded jitter puts the real
+extractable entropy at roughly ~1 bit per byte gathered. That is why the
+handshake caller MUST stir generously (`stir(4096)`, not `stir(32)`) and feed
+whatever wall-clock/UI timestamps are available before ever requesting the
+premaster — this class cannot manufacture entropy that was never gathered.
+
+### nok.core.tls.TlsException
+
+```java
+public class TlsException extends java.io.IOException {
+    public TlsException(String msg);
+}
+```
+Every class in this package throws this and only this. No exception chaining
+(Java 1.3 has none) — fold `cause.toString()` into the message at the throw
+site. Extends `IOException` so a caller already catching stream/socket
+failures can fold a TLS failure into the same catch and fall back.
+
+### nok.core.tls.Asn1  (minimal cursor-style DER/ASN.1 reader)
+
+```java
+public final class Asn1 {
+    public static final int TAG_SEQUENCE, TAG_SET, TAG_INTEGER, TAG_BIT_STRING, TAG_OCTET_STRING,
+        TAG_NULL, TAG_OID, TAG_PRINTABLE_STRING, TAG_IA5_STRING, TAG_UTC_TIME, TAG_GENERALIZED_TIME,
+        TAG_CTX0, TAG_CTX3;                          // = 0x30,0x31,0x02,0x03,0x04,0x05,0x06,0x13,0x16,0x17,0x18,0xa0,0xa3
+    public Asn1(byte[] buf, int off, int len);        // read-only view over buf[off, off+len)
+    public boolean hasMore();
+    public int tag();                                 // next TLV's tag, -1 if exhausted; does NOT advance
+    public Asn1 readSeq() throws TlsException;              // = readSeqOf(TAG_SEQUENCE)
+    public Asn1 readSeqOf(int expectedTag) throws TlsException;   // enter a constructed TLV; sub-reader bounded to it
+    public byte[] readValue(int expectedTag) throws TlsException; // contents only, tag asserted
+    public byte[] readAny() throws TlsException;            // full TLV verbatim (tag+len+value)
+    public void skip() throws TlsException;
+    public static int len(byte[] b, int off, int[] outContentOff) throws TlsException;  // DER short/long-form length
+}
+```
+TLV framing only — no BER indefinite-length, no tag-specific decoding (callers
+interpret INTEGER/OID/time bytes themselves). ROBUSTNESS IS SECURITY HERE:
+every byte arrives before any signature is checked, so every read bounds-checks
+against its slice and throws `TlsException` rather than letting an
+`ArrayIndexOutOfBoundsException` escape — a truncated tag, a truncated or
+overflowing length, BER's indefinite length (`0x80`, illegal in DER), a length
+running past the slice. `readSeqOf` scopes a sub-reader to exactly the entered
+value's contents, so it can never walk into a sibling TLV. `readAny` exists
+because `tbsCertificate` must be re-hashed exactly as it appeared on the wire
+(`X509.verifiedBy`) — re-encoding from parsed fields could silently disagree
+with a CA using a non-canonical but still valid encoding.
+
+### nok.core.tls.X509  (certificate parse, PKCS#1 v1.5 verify, chain-to-pinned-root)
+
+```java
+public final class X509 {
+    public static final int MAX_CHAIN = 10;           // longest presented chain this will look at
+    public byte[] tbs;                                // tbsCertificate TLV, verbatim
+    public byte[] sigAlgOid, signature, modulus, pubExp, subjectDN, issuerDN;
+    public String subjectCN;                          // null when the subject has no CN
+    public String[] sanDns;                           // dNSName SAN entries; never null, empty if absent
+    public long notBefore, notAfter;                   // epoch ms UTC
+    public boolean isCa;                               // basicConstraints cA
+    public int pathLen;                                // basicConstraints pathLenConstraint, -1 = unconstrained
+    public boolean keyCertSign;                        // keyUsage keyCertSign; true when keyUsage is absent
+    public static boolean clockSkipped;                // set by every verifyChain call; see below
+
+    public static X509 parse(byte[] der) throws TlsException;
+    public boolean verifiedBy(X509 issuer);            // PKCS#1 v1.5 RSA-SHA256/384/1; false, never throws
+    public static boolean hostMatches(String host, X509 leaf);   // SAN dNSName first, subject CN only if no SAN
+    public static boolean verifyChain(byte[][] derChain, byte[] pinnedRootDer, String host, long now);
+}
+```
+`verifyChain` is the gate and enforces, in order: the leaf's name matches
+`host`; every certificate is signed by the next, and the last presented
+certificate is signed by (or IS) `pinnedRootDer` — a chain reaching any other,
+however genuine, is rejected, which is the entire point of pinning; every
+**issuer** carries `basicConstraints CA:TRUE`, `keyCertSign` (if it states a
+`keyUsage` at all), and a `pathLenConstraint` covering the intermediates below
+it — without this check, anyone holding *any* end-entity certificate issued
+under the pinned root could mint a certificate for `api.github.com` with their
+own key, and every signature in that forged chain would still verify
+(`test/TestX509.java` mounts exactly this attack); the whole chain is inside
+its validity window at `now`, UNLESS `now <= 0` (device clock unset), in which
+case the date check is skipped and `clockSkipped` is set true so the caller can
+surface it — signature and pinning checks are never skipped by this flag.
+`verifiedBy` does the safe direction of PKCS#1 v1.5: build the block the
+issuer MUST have signed and compare all k bytes, never decrypt-then-scan
+(the Bleichenbacher'06/BERserk hole). `hostMatches`/wildcard rule: a leading
+`*.` matches exactly one label (`*.github.com` covers `api.github.com`, not
+`a.b.github.com`, not bare `github.com`); once any SAN exists the CN is
+ignored entirely. Deliberately NOT enforced: revocation (no CRL/OCSP fetch is
+possible here), name constraints, certificate policies, unrecognised critical
+extensions — accepted as a policy-only residual risk since the pinned root
+itself has no name constraints. Signature algorithms accepted:
+`sha256WithRSAEncryption`, `sha384WithRSAEncryption` (both Sectigo
+intermediates on the real chain use this one), `sha1WithRSAEncryption`.
+
+### nok.core.tls.TlsRecord  (CBC record layer: MAC-then-encrypt, explicit IV)
+
+```java
+public final class TlsRecord {
+    public TlsRecord(byte[] clientMacKey, byte[] serverMacKey, byte[] clientKey, byte[] serverKey);
+    public byte[] seal(int contentType, byte[] plain, byte[] iv16);          // fragment only, no 5-byte header
+    public byte[] open(int contentType, byte[] record) throws TlsException; // inverse; throws on MAC/padding failure
+}
+```
+Only the record FRAGMENT is handled here — the 5-byte header
+(`type || 03 03 || uint16 length`) is written/parsed by `TlsClient`, since
+framing needs the socket and this class must stay javax-free. `seal` always
+writes with the CLIENT keys, `open` always reads with the SERVER keys; the two
+64-bit sequence numbers start at 0 and step once per successfully processed
+record, and are never reset here (this object is only constructed AFTER
+ChangeCipherSpec — every handshake record before CCS is plaintext and never
+reaches this class). A failed `open()` does NOT advance `seqIn`. Side channels:
+`open()`'s padding and MAC checks are the Lucky-13 / padding-oracle surface, so
+they check all 256 possible padding positions with a fixed iteration count and
+no early exit, always recompute and compare the MAC (even when padding is
+already known bad), and throw ONE exception with ONE message for both —
+measured on desktop JDK, a valid-padding record and a single-corrupted-pad-byte
+record of identical length differ by ~0ns out of ~14us. One small, accepted
+residual leak remains (documented in the class's own header): the number of
+SHA-1 compression blocks in the recomputed MAC still tracks the claimed
+padding length by ~1.5us out of ~13us at the widest span; closing it needs a
+constant-block-count HMAC this codebase does not have, and is judged
+acceptable since the first bad record kills the connection (one measurement
+per full RSA handshake).
+
+### nok.core.tls.TlsClient  (handshake state machine + application data)
+
+```java
+public final class TlsClient {
+    public TlsClient(java.io.InputStream netIn, java.io.OutputStream netOut, String host, byte[] pinnedRootDer);
+    public void handshake() throws java.io.IOException;      // full flow; throws TlsException on any failure
+    public void write(byte[] appData) throws java.io.IOException;
+    public byte[] read() throws java.io.IOException;         // null once the server has sent close_notify
+    public void close();                                      // best-effort close_notify + stream close
+    // public so the desktop suite can pin them against a JCA oracle:
+    public static byte[] masterSecret(byte[] preMaster, byte[] clientRandom, byte[] serverRandom);
+    public static byte[] keyBlock(byte[] master, byte[] clientRandom, byte[] serverRandom);
+    public static byte[] rsaEncryptPkcs1(byte[] modulus, byte[] pubExp, byte[] msg) throws TlsException;
+}
+```
+Exactly one suite (`TLS_RSA_WITH_AES_128_CBC_SHA`, `0x00,0x2F`), one version
+(TLS 1.2, `03 03`), no resumption, no renegotiation, no client certificates —
+a `ServerKeyExchange`, `CertificateRequest`, or a `ServerHello` selecting
+anything else all end the connection rather than being tolerated. Static RSA
+key exchange means **no forward secrecy**: it is the only key exchange whose
+client side is a single modular exponentiation with a small public exponent,
+which is what makes it viable on the E71's KVM at all; an attacker who records
+a session and later obtains GitHub's private key can decrypt it — a trade
+documented here and in the plan, and the reason the LAN bridge is kept as the
+default. Takes plain `java.io` streams rather than a `SocketConnection` so it
+stays javax-free and the identical handshake code can be proven on a desktop
+`java.net.Socket` (`test/manual/TlsLive.java`) before any javax socket wrapper
+exists — see the STATUS note at the top of this section. `handshake()` runs
+ClientHello -> ServerHello/Certificate/ServerHelloDone -> `X509.verifyChain`
+against the pinned root (checked BEFORE any secret is derived) ->
+ClientKeyExchange (RSA-encrypted 48-byte premaster) -> key derivation via
+`Prf` -> ChangeCipherSpec -> both Finished messages, each covered by a running
+transcript hash. Not thread-safe: one connection, one thread.
+
+### nok.core.tls.Prf  (TLS 1.2 PRF, P_SHA256 only)
+
+```java
+public final class Prf {
+    public static byte[] prf(byte[] secret, String label, byte[] seed, int outLen);
+}
+```
+`PRF(secret,label,seed) = P_hash(secret, label_bytes || seed)`,
+`P_hash(secret,s) = HMAC(secret,A(1)||s) || HMAC(secret,A(2)||s) || ...`,
+`A(0)=s`, `A(i)=HMAC(secret,A(i-1))`, via `Hmac.sha256` — TLS 1.2 pins every
+suite that does not specify otherwise to SHA-256, which covers the one suite
+this client speaks. `label` is ASCII bytes with no trailing NUL. Pinned
+against the RFC 5246 PRF-SHA256 known-answer vector in `test/TestPrf.java`.
+
+### nok.core.Fallback  (the direct-then-bridge decision; nothing else)
+
+```java
+public final class Fallback {
+    public interface Leg {
+        Object run(boolean direct) throws IOException;  // true = direct-TLS attempt, false = bridge
+    }
+    public static Object run(boolean tryDirect, Leg leg) throws IOException;
+}
+```
+The one seam `nok.sync.GitHub.send` routes every API call through, so the
+try-direct/fall-back-to-bridge rule exists exactly once rather than once per
+endpoint. `run`: if `tryDirect`, calls `leg.run(true)` inside a catch of
+`Throwable` (not `IOException`) and returns its result if non-null; on ANY
+throw or a null result, falls through to `leg.run(false)` (the bridge), whose
+own result or exception is returned/thrown as-is, uncaught. The wide catch is
+deliberate: the direct leg drives a hand-rolled TLS stack whose failures are
+not all checked (a malformed certificate can surface as
+`ArrayIndexOutOfBoundsException`, a big handshake on a ~2MB heap as
+`OutOfMemoryError`), and none of those may strand a user who has a working
+bridge configured. The direct failure is swallowed silently — not rethrown,
+not logged, not surfaced to `SyncListener` — because it is not an error yet,
+it is a transport that did not work out; the bridge's result (success or its
+own `IOException`) is the one the caller sees. `run` keeps no state across
+calls: a failed direct attempt is retried, not disabled, on the next call.
+`Object` (not `HttpResp`) is the return type because `nok.core` may not import
+anything `nok.sys` — the one caller (`GitHub.send`) casts it back. Pinned by
+`test/TestDirectFallback.java` (26 assertions): direct-succeeds skips the
+bridge entirely; `IOException`/`RuntimeException`/`Error`/null from the direct
+leg all fall back; a failing bridge's own exception still surfaces; a null
+`Leg` throws `IOException` rather than `NullPointerException`; repeated calls
+are independent (no sticky disable).
+
+---
+
 ## nok.sys.Config  (RMS-backed key-value store; RecordStore name "nokcfg")
 
 ```java
@@ -398,7 +755,8 @@ public final class Config {
 Serialization: single record, DataOutputStream: writeInt(count) then writeUTF(key)/writeUTF(value) pairs.
 Known keys: `vault` (file URL, trailing '/'), `gh.owner`, `gh.repo`, `gh.branch` (default "main"),
 `gh.token`, `gh.api` (default "https://api.github.com"), `sync.auto` ("1"/"0", default "1"),
-`sync.interval` (minutes, default "15"), `sync.strategy` ("both"|"local"|"remote", default "both").
+`sync.interval` (minutes, default "15"), `sync.strategy` ("both"|"local"|"remote", default "both"),
+`gh.direct` ("1"/"0", default "0" — opt into the native-TLS direct path, Settings "Direct GitHub (beta)").
 
 ## nok.sys.Files  (JSR-75 wrapper; `rel` paths are vault-relative, '/'-separated, no leading '/')
 
@@ -441,6 +799,8 @@ public final class HttpResp {
 public final class Http {
     public static HttpResp request(String method, String url, Hashtable headers, byte[] body)
         throws IOException;
+    public static HttpResp requestDirect(String method, String url, Hashtable headers, byte[] body)
+        throws IOException;   // url MUST be https://; over nok.sys.TlsSocket, not javax.microedition.io
 }
 ```
 - Connector.open(url, Connector.READ_WRITE, true) cast to HttpConnection (works for https too).
@@ -450,6 +810,41 @@ public final class Http {
 - Capture response headers: etag, location, content-type, x-ratelimit-remaining.
 - Follow up to 3 redirects (301/302/303/307) for GET only (re-open with Location).
 - Close connection + streams in finally.
+- `requestDirect`: bypasses javax.microedition.io entirely and speaks HTTP/1.1 by hand
+  (request line, header block, chunked/Content-Length/EOF body de-framing) over one
+  `nok.sys.TlsSocket` per call, torn down after. Same redirect loop, header whitelist and
+  `HttpResp` shape as `request`, so a caller cannot tell the transports apart. A non-`https://`
+  url, a redirect leaving https, a malformed status line, or a header carrying a CR/LF all
+  throw `IOException` rather than downgrading or injecting. Opt-in and never load-bearing —
+  every caller (`GitHub.send` via `nok.core.Fallback`) falls back to `request` over the bridge
+  when this throws.
+
+---
+
+## nok.sys.TlsSocket  (MIDP end of the native TLS client; this package MAY import javax.microedition.io)
+
+```java
+public final class TlsSocket {
+    public TlsSocket(String host, int port) throws IOException;   // connects + hands off to TlsClient.handshake()
+    public java.io.OutputStream out();     // buffers; emits one TLS record per flush()
+    public java.io.InputStream in();       // -1 once the peer sends close_notify
+    public void close();                   // best-effort close_notify, then streams, then the socket
+}
+```
+Opens `socket://host:port` (`SocketConnection`, `DELAY` off best-effort), loads the pinned root
+from the jar (`/tls/usertrust-rsa-root.der`) and constructs/runs a `TlsClient` over the socket's
+streams — the only bridge between the javax-free crypto/handshake stack and a real MIDP
+connection, and deliberately the one class in this feature that is NOT desktop-testable. The
+constructor BLOCKS on DNS, on a MIDP "allow network access?" prompt, on the TCP connect, and then
+on the handshake's RSA modular exponentiations (real seconds on a 369 MHz ARM11) — callers MUST be
+on a worker thread, never the MIDP event thread. Any failure during construction (missing pinned
+root, refused permission, dead radio, a certificate that does not verify) tears down everything
+already opened and rethrows; nothing half-open is left behind. One connection, one request/response
+exchange, then `close()` — no pooling, no reuse; a fresh `TlsSocket` (and a fresh handshake) is paid
+for every single direct API call, unlike the bridge, which pays for exactly one TLS handshake per
+`ghproxy.py` process lifetime, not per request. A jar built without `res/tls` cannot construct one
+at all (the resource load fails before any socket opens), so a build missing that folder simply
+never offers a working direct path — the caller's fallback still applies.
 
 ---
 
@@ -488,6 +883,14 @@ public final class GitHub {
 - deleteFile: DELETE .../contents/{path} with {"message","sha","branch"}.
 - Headers on every call: Authorization: "token " + gh.token ; Accept: "application/vnd.github+json".
 - Non-2xx: parse json "message" if possible, throw IOException("HTTP <code> <message>").
+- Every endpoint routes through a private `send(method,path,headers,body)` seam: when Config
+  `gh.direct` is "1" it tries `Http.requestDirect(method, "https://api.github.com"+path, ...)`
+  first via `nok.core.Fallback`, falling back to the unchanged bridge path
+  (`Http.request(method, apiBase()+path, ...)`) on ANY failure from the direct leg. The direct
+  base is the fixed constant `https://api.github.com`, never `apiBase()` — the direct transport
+  pins GitHub's own certificate chain, so pointing it at an Enterprise host or the bridge could
+  only fail the handshake. `gh.direct` defaults to "0"; a user who never sets it sees no change
+  in behavior at all.
 
 ## nok.sync.SyncListener
 
@@ -630,9 +1033,19 @@ public final class Settings extends Form implements CommandListener {
 ```
 Fields: TextField owner, repo, branch, token (TextField.ANY — token visible; masked input on
 Symbian breaks paste), api url, ChoiceGroup "Auto sync" (On/Off), ChoiceGroup interval
-(5/15/30/60 min), ChoiceGroup conflicts ("Keep both", "Prefer phone", "Prefer GitHub").
+(5/15/30/60 min), ChoiceGroup conflicts ("Keep both", "Prefer phone", "Prefer GitHub"), an
+info line ("Direct TLS: no bridge, falls back to it") followed by ChoiceGroup "Direct GitHub
+(beta)" (Off/On, bound to `gh.direct`, default Off).
 Commands: "Save" (Config.set all, alert "Saved", m.back()), "Test" (background thread →
-new GitHub().test() → alert result), "Change vault" (new VaultPicker), "Back".
+private `testConnection()` with the ON-SCREEN, possibly-unsaved owner/repo/branch/token/api
+values → alert result — deliberately NOT `new GitHub().test()`, since that reads Config and
+so cannot see an edit the user has not saved yet), "Change vault" (new VaultPicker), "Back".
+**Note:** `testConnection()` always calls `Http.request()` (the bridge/API-URL transport) and
+never consults `gh.direct` or `Http.requestDirect` — so "Test" verifies owner/repo/branch/token
+reachability the same way regardless of the Direct GitHub (beta) toggle, and its result says
+nothing about whether the direct-TLS path itself is working. (`GitHub.test()`, unlike this
+row's handler, DOES route through `send()`/`Fallback` and therefore does respect `gh.direct` —
+it is simply not what the "Test" button calls, since it can only read already-saved Config.)
 
 ## nok.ui.Viewer  (the renderer — be thorough)
 

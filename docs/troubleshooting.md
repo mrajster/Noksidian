@@ -15,6 +15,7 @@ Quick index:
 | `conflict: <path>` | [conflict: path errors](#conflict-path-errors) |
 | Nothing syncs, every attempt fails | [Nothing syncs at all (it's TLS)](#nothing-syncs-at-all-its-tls) |
 | Bridge set up but unreachable | [Bridge unreachable](#bridge-unreachable) |
+| Direct GitHub (beta) doesn't seem to do anything | [Direct GitHub fails / falls back to the bridge](#direct-github-fails--falls-back-to-the-bridge) |
 | `repo too large` | ["repo too large"](#repo-too-large) |
 | Some files just never sync | [Files that never sync](#files-that-never-sync) |
 | `<<<<<<< phone` appeared in a note | [Conflict markers in a note](#conflict-markers-appeared-in-a-note) |
@@ -108,6 +109,50 @@ your LAN and set **Settings → API URL** to `http://<machine-ip>:8180`. Full se
 is in [the sync guide's bridge section](sync.md#step-2-the-tls-bridge) (short
 version in the README's *"The TLS catch"* section). Any other TLS-1.2-terminating
 reverse proxy (nginx, Caddy) pointed at `https://api.github.com` works too.
+
+(This is separate from **Direct GitHub (beta)** below — that toggle uses the app's
+own built-in TLS client and ignores the API URL field entirely, always talking to
+`https://api.github.com` directly. It is a different code path from the one this
+symptom describes.)
+
+### Direct GitHub fails / falls back to the bridge
+
+Symptom: you turned on **Settings → Direct GitHub (beta)**, but sync seems to behave
+exactly as before — same speed, same everything — or a sync pass you'd expect to
+succeed still fails.
+
+This is largely by design: a failed direct attempt falls back to your configured
+bridge **silently**, request by request, with no separate notice in the ticker or
+end-of-sync summary. So "it doesn't seem to do anything" usually means direct is
+failing every time and the bridge is quietly doing all the work, exactly as it did
+before you flipped the toggle. Causes, roughly most to least likely:
+
+- **The handset refused the network permission for this connection.** Unsigned
+  MIDlets can be prompted per socket, and if you (or the App Manager's policy)
+  answered "no", that request fails immediately. See [Permission prompts every
+  time](#permission-prompts-on-every-action) — setting **Network access** to *Ask
+  first time only* avoids repeated prompts.
+- **GitHub stopped accepting the legacy cipher suite.** Direct mode speaks exactly
+  one TLS 1.2 cipher suite, which IETF guidance (RFC 10015, July 2026) now says
+  servers should stop offering. GitHub still accepted it as of this writing, but if
+  that changes, every direct attempt fails the same way from then on and every
+  request quietly uses the bridge instead — there is nothing to fix on your end,
+  direct mode has simply reached the end of its useful life on this server.
+- **The device clock is badly wrong.** A clock so far off it looks unset skips the
+  certificate's date check entirely (not the signature check — an untrusted or
+  wrong-hostname certificate is still rejected either way) and is otherwise
+  harmless to this feature; a clock that is set but wrong enough to fall outside
+  the certificate's validity window makes every handshake fail. Check the phone's
+  date/time under *Menu → Tools → Settings → General → Time and date*.
+- **The installed jar was built without the bundled trust root.** `res/tls/` must
+  be present in the repo checkout before `./build.sh` runs (see [Building &
+  installing](install.md)); a jar built without it cannot construct a direct
+  connection at all and always falls back, identically to direct being off.
+
+Remedy: there isn't one you need to act on. Keep your bridge configured in **API
+URL** — that is the automatic fallback, it never stops working because of anything
+above, and the whole point of this feature being opt-in is that turning it on
+cannot leave sync worse off than turning it off again would.
 
 ### Bridge unreachable
 

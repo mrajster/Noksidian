@@ -188,6 +188,67 @@ http://:8180 {
 }
 ```
 
+## Direct connection (beta)
+
+Noksidian also ships a hand-rolled TLS 1.2 client built into the app itself, so the phone
+can talk to `https://api.github.com` directly — no bridge machine, no `ghproxy.py`, no
+LAN required. It is **opt-in and off by default**, and it automatically falls back to
+whatever bridge you have configured in **API URL** the moment it cannot complete a
+request, so turning it on cannot leave you worse off than before.
+
+### Enabling it
+
+In **Settings**, switch **Direct GitHub (beta)** to **On**. Leave **API URL** pointed at
+your bridge (or `https://api.github.com`, its default) exactly as before — it keeps
+serving as the fallback and is never consulted while direct connections are succeeding.
+Nothing else changes: same owner/repo/branch/token, same sync schedule, same conflict
+policy.
+
+### What it actually does
+
+Every GitHub API call first tries a direct TLS 1.2 handshake to `api.github.com` using
+one fixed cipher suite (`TLS_RSA_WITH_AES_128_CBC_SHA`) and a certificate chain verified
+against a single pinned root bundled in the app. If that succeeds, the bridge is never
+touched for that call. If it fails for any reason, the same call is retried over your
+configured bridge, silently — there is no separate notice that a request fell back,
+and a failure on one request does not disable direct for the next: every call tries
+direct fresh.
+
+Because there is no connection reuse, **each individual API call pays for its own TLS
+handshake** — a sync pass touching many files (a large first sync, a big batch of
+edits) does one handshake per file, not one for the whole pass, and each handshake costs
+several seconds of phone-side RSA math. A busy pass can be noticeably slower with direct
+turned on than with the bridge, where the phone only ever speaks plain HTTP and all the
+TLS cost happens once, on the bridge machine's much faster CPU.
+
+### Caveats — read before turning this on
+
+- **No forward secrecy.** The one cipher suite this client speaks uses static RSA key
+  exchange, not the ephemeral Diffie-Hellman a modern browser would negotiate. Someone
+  who records your direct traffic and later obtains GitHub's private key could decrypt
+  it after the fact. The bridge hop has its own, different trade-off (plain HTTP on your
+  LAN) — see the security caveats above.
+- **Longevity is not guaranteed.** RFC 10015 (July 2026) deprecates static-RSA key
+  exchange in TLS 1.2 to a MUST NOT. GitHub still accepts this suite today, but has every
+  reason to remove it eventually. When that happens, direct connections simply stop
+  working and every request falls back to the bridge automatically — nothing breaks, you
+  just stop benefiting from it. This is exactly why the bridge is kept and stays the
+  default, not a legacy leftover.
+- **Weaker randomness than a desktop TLS stack.** MIDP has no `SecureRandom`; the one
+  secret this handshake generates is seeded from timing jitter gathered on the phone,
+  which is honestly a thin entropy source on a slow handset.
+- **The permission prompt.** Direct mode opens a raw socket to port 443, same as any
+  other network access — Symbian's unsigned-MIDlet prompt may ask for permission on it,
+  possibly on every connection depending on your App Manager's setting for Noksidian
+  (see [Permission prompts every time](troubleshooting.md#permission-prompts-on-every-action)
+  to reduce it to once per launch).
+- **A jar built without the bundled root** (see [Building & installing](install.md))
+  cannot offer direct mode at all; it behaves as if the toggle were off.
+
+If a direct request ever fails and you want to know why, [the troubleshooting
+guide](troubleshooting.md#direct-github-fails--falls-back-to-the-bridge) has the common
+causes.
+
 ## Sync over mobile data
 
 At home, phone and bridge share a LAN and everything above just works. Away from home,
