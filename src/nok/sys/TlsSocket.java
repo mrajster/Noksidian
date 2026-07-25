@@ -39,6 +39,19 @@ import nok.core.tls.TlsException;
  * against the permission prompt itself. Callers use a worker thread (Sync
  * already has one).
  *
+ * Timeouts: every connection runs under a watchdog thread that force-closes
+ * the socket once DEADLINE_MS has passed (see startWatchdog). That is not
+ * over-engineering, it is the only remedy MIDP leaves: SocketConnection's
+ * option set has no read timeout, the three-argument Connector.open timeout
+ * flag is a hint an implementation may ignore, and Thread.interrupt() does
+ * NOT unblock a CLDC socket read. Without it a peer that merely accepts the
+ * TCP connection and then sends nothing blocks the worker thread for good -
+ * and since the caller's finally never runs, the SocketConnection is never
+ * closed either, so a handful of such stalls exhausts the device's connection
+ * handles and kills all further networking until a restart (see close()).
+ * Closing the socket from another thread is what makes the blocked read
+ * throw, which is why the watchdog closes rather than signals.
+ *
  * Lifetime: one connection, one request/response exchange, then close(). No
  * pooling and no reuse - the handshake is far too expensive to throw away
  * casually, but keeping a socket parked open on a phone radio is worse, and
@@ -63,6 +76,28 @@ public final class TlsSocket {
      */
     private static final int OUT_BUF = 4096;
 
+    /**
+     * Whole-operation budget - open, handshake, request and response together,
+     * not per read - after which the watchdog closes the socket underneath
+     * whoever is blocked on it.
+     *
+     * Deliberately generous, because this is a LAST-RESORT bound and not a
+     * latency target: too small a number breaks honest use on a slow handset
+     * on a slow radio, and the cost of that is a needless demotion to the
+     * bridge. The budget it has to cover: DNS plus a TCP connect over a phone
+     * radio (tens of seconds when the signal is poor), then a handshake whose
+     * four 4096-bit modular exponentiations have never been measured on the
+     * E71's 369 MHz ARM11 - MicroEmulator's 322 ms says nothing about desktop
+     * -class CPU vs an interpreter on ARM11, and an order of magnitude either
+     * way is entirely plausible - plus three round trips, then the exchange
+     * itself over EDGE. 30s + 60s + 30s, rounded to two minutes.
+     *
+     * What it actually changes is only the failure case: a stalled peer costs
+     * two minutes and a released socket handle instead of a wedged worker
+     * thread and a leaked handle forever.
+     */
+    private static final long DEADLINE_MS = 120000L;
+
     private SocketConnection sock;
     private InputStream netIn;
     private OutputStream netOut;
@@ -76,7 +111,28 @@ public final class TlsSocket {
     private final Out appOut = new Out();
     private final In appIn = new In();
 
+    /**
+     * Monitor for the two flags below and for the watchdog's timed wait. A
+     * dedicated object rather than "this": the instance is handed out to
+     * TlsClient and to callers through in()/out(), and a lock nobody else can
+     * reach cannot be held by anybody else at the moment close() needs it.
+     */
+    private final Object lock = new Object();
+
+    /**
+     * Guarded by lock. Set by whichever of close() and the watchdog gets there
+     * first, and that thread alone runs teardown() - which is what makes a
+     * double close safe rather than two threads racing through the same four
+     * stream closes.
+     */
     private boolean closed;
+
+    /**
+     * Guarded by lock. Set only by the watchdog, read by timeoutOr() so that a
+     * read which failed because the watchdog pulled the socket out from under
+     * it reports the deadline rather than the stack's own "socket closed".
+     */
+    private boolean timedOut;
 
     /**
      * Connects, handshakes, and returns only when the peer is authenticated
@@ -105,19 +161,43 @@ public final class TlsSocket {
         boolean ok = false;
         try {
             try {
-                // The one-argument overload on purpose: this exact call is what
-                // the Task 0 device probe proved an unsigned MIDlet may make to
-                // port 443 on stock S60 3rd FP1. It offers no timeout flag, so a
-                // handset that has wandered out of range blocks here until the
-                // stack gives up - which is survivable only because callers are
-                // on a worker thread, never the event thread.
-                sock = (SocketConnection) Connector.open(url);
+                try {
+                    // The trailing 'true' asks the stack to deliver timeout
+                    // exceptions instead of blocking indefinitely, exactly as
+                    // the bridge path does (Http.once). Honouring it is
+                    // optional for a MIDP implementation and Symbian is not
+                    // known to, so this is the belt and the watchdog started
+                    // below is the braces - but it is the only thing that can
+                    // bound the connect itself, which happens before there is
+                    // any handle for a watchdog to close.
+                    //
+                    // Not a departure from what the Task 0 device probe
+                    // validated: Connector.open(url) is defined as
+                    // open(url, READ_WRITE, false), so the mode is identical
+                    // to the one-argument call an unsigned MIDlet was proved
+                    // to be allowed to make to port 443 on stock S60 3rd FP1,
+                    // and only the timeout hint is added. The permission
+                    // decision cannot differ.
+                    sock = (SocketConnection) Connector.open(url,
+                            Connector.READ_WRITE, true);
+                } catch (IllegalArgumentException e) {
+                    // A stack that rejects the timeout flag outright must not
+                    // cost us the direct path: retry the exact call the device
+                    // probe validated. The watchdog bounds it either way.
+                    sock = (SocketConnection) Connector.open(url);
+                }
             } catch (IOException e) {
                 // The Symbian stack's own message is frequently a bare numeric
                 // code; naming the stage and the URL is what makes a failure
                 // read off the phone screen actionable.
                 throw new IOException("tls open " + url + ": " + e.toString());
             }
+            // Started the instant there is a handle worth rescuing, and before
+            // the handshake rather than after it: the handshake's own reads
+            // are precisely what a peer that accepts and then says nothing
+            // stalls, so a watchdog armed only for the exchange would guard
+            // the cheap half and leave the expensive half unguarded.
+            startWatchdog();
             // Nagle off, best effort. The handshake is a run of small writes
             // followed by a read (ClientKeyExchange, ChangeCipherSpec,
             // Finished), which is precisely the pattern where Nagle's algorithm
@@ -134,6 +214,12 @@ public final class TlsSocket {
             tls = new TlsClient(netIn, netOut, host, root);
             tls.handshake();
             ok = true;
+        } catch (IOException e) {
+            // A handshake the watchdog rescued fails with whatever the stack
+            // throws for "the socket went away underneath you" - or with
+            // TlsClient's own "closed mid-record" if the read saw EOF instead.
+            // Relabel it so the phone screen names the real cause.
+            throw timeoutOr(e);
         } finally {
             // finally rather than catch: this must also run for a
             // RuntimeException or an Error (an OutOfMemoryError mid-handshake
@@ -166,16 +252,43 @@ public final class TlsSocket {
      * native connection handles are scarce on the E71, and leaking one
      * eventually kills all further networking on the device.
      *
+     * Safe to call while the watchdog is firing, and vice versa: the flag is
+     * claimed under the monitor, so exactly one of the two threads ever runs
+     * the teardown and the loser returns quietly instead of racing it or
+     * throwing. That is the whole double-close story.
+     *
      * Does NOT flush out(): this is a teardown, it runs on the failure path
      * too, and pushing a half-written request onto a connection that is about
      * to be closed helps nobody. Callers flush (or close) the stream they
      * wrote to before they get here.
      */
     public void close() {
-        if (closed) {
-            return;
+        synchronized (lock) {
+            if (closed) {
+                // Either already torn down, or the watchdog is inside
+                // teardown() right now; in both cases there is nothing left
+                // for this caller to do and doing it anyway would mean two
+                // threads in the same four stream closes.
+                return;
+            }
+            closed = true;
+            // Wakes the watchdog so it dies now instead of sitting out the
+            // remainder of its deadline. CLDC 1.1 has no daemon threads, so a
+            // thread still counting down is a thread that can keep the VM
+            // alive after the MIDlet is finished with this connection.
+            lock.notifyAll();
         }
-        closed = true;
+        teardown();
+    }
+
+    /**
+     * The teardown itself, run exactly once by whichever thread claimed the
+     * closed flag. Separate from close() so the watchdog can run it WITHOUT
+     * holding the monitor: sock.close() on a wedged connection may itself
+     * block in the native stack, and holding the lock through that would stall
+     * the very close() call the watchdog is racing.
+     */
+    private void teardown() {
         try {
             if (tls != null) {
                 // Already best-effort internally, and it closes netIn/netOut
@@ -211,6 +324,105 @@ public final class TlsSocket {
 
     // ------------------------------------------------------------------
     // internals
+
+    /**
+     * Arms the deadline. One thread per connection, and it exists because
+     * nothing cheaper works on this platform: MIDP defines no read timeout
+     * socket option, SocketConnection has no equivalent of setSoTimeout, and
+     * Thread.interrupt() does not unblock a CLDC socket read - the reading
+     * thread simply stays in the native call. Closing the connection from
+     * another thread is the one action that makes that read return, so the
+     * watchdog's job is to hold a reference to the socket and close it.
+     *
+     * Refusing to construct when the thread cannot be started is the same
+     * judgement this class already makes about a missing pinned root: an
+     * unguarded connection is the exact defect being removed here, and the
+     * caller always has the bridge to fall back to.
+     */
+    private void startWatchdog() throws IOException {
+        Thread t = new Thread(new Watchdog(System.currentTimeMillis() + DEADLINE_MS));
+        try {
+            t.start();
+        } catch (Throwable e) {
+            // Throwable: a handset out of thread slots or out of heap fails
+            // here with an Error, not an Exception.
+            throw new TlsException("TLS: cannot arm the connection watchdog: "
+                    + e.toString());
+        }
+    }
+
+    /**
+     * Returns the exception a failed operation should actually report: the
+     * one that was thrown, unless the watchdog had already closed the socket,
+     * in which case the stack's "connection closed" (or TlsClient's truncation
+     * error) is a symptom and the deadline is the cause.
+     *
+     * A TlsException so the result is still an ordinary IOException - the
+     * direct/bridge decision must treat a timeout as it treats every other
+     * direct-path failure, i.e. fall back, and a distinct exception type would
+     * invite somebody to special-case it.
+     */
+    private IOException timeoutOr(IOException e) {
+        synchronized (lock) {
+            if (!timedOut) {
+                return e;
+            }
+        }
+        return new TlsException("TLS: no progress within " + DEADLINE_MS
+                + " ms; connection closed by the watchdog");
+    }
+
+    /**
+     * The deadline thread. Sleeps in Object.wait until either the deadline
+     * arrives or close() notifies it, so it costs one parked thread and no CPU
+     * at all - no polling, no per-record work, nothing that scales with the
+     * size of the transfer.
+     */
+    private final class Watchdog implements Runnable {
+
+        /** Absolute wall-clock instant, because CLDC has no System.nanoTime. */
+        private final long deadline;
+
+        Watchdog(long deadline) {
+            this.deadline = deadline;
+        }
+
+        public void run() {
+            synchronized (lock) {
+                while (!closed) {
+                    // Recomputed every pass: wait(long) may return early
+                    // (spurious wakeup, or the notifyAll from a close that
+                    // raced this loop), and re-deriving the remainder from the
+                    // absolute deadline is what keeps those harmless.
+                    long left = deadline - System.currentTimeMillis();
+                    if (left <= 0L) {
+                        break;
+                    }
+                    try {
+                        lock.wait(left);
+                    } catch (InterruptedException e) {
+                        // Nothing interrupts this thread today. If something
+                        // ever does, stand down rather than fire: an interrupt
+                        // is not evidence that the peer stalled, and closing a
+                        // healthy connection would be the worse mistake.
+                        return;
+                    }
+                }
+                if (closed) {
+                    // The ordinary ending: the exchange finished, close() tore
+                    // everything down and woke us. Returning here is what
+                    // stops this thread from outliving the connection.
+                    return;
+                }
+                // Deadline blown, and this thread claims the teardown - see
+                // close() for why claiming it under the monitor is what makes
+                // a concurrent close safe.
+                closed = true;
+                timedOut = true;
+            }
+            teardown();
+        }
+    }
 
     /**
      * Reads the pinned root out of the jar. A missing resource means the jar
@@ -290,7 +502,7 @@ public final class TlsSocket {
                 // Big write: flush what is queued so byte order is preserved,
                 // then hand the caller's array to the record layer directly.
                 flush();
-                tls.write(copy(b, off, n));
+                send(copy(b, off, n));
                 return;
             }
             if (len + n > buf.length) {
@@ -309,7 +521,20 @@ public final class TlsSocket {
             // Cleared BEFORE the write so a failed record cannot be re-sent by
             // a later flush() on the way out through close().
             len = 0;
-            tls.write(rec);
+            send(rec);
+        }
+
+        /**
+         * tls.write, with a watchdog-closed socket relabelled. Writing blocks
+         * too once the peer stops reading and the send buffer fills, so this
+         * path needs the same treatment as the read path.
+         */
+        private void send(byte[] rec) throws IOException {
+            try {
+                tls.write(rec);
+            } catch (IOException e) {
+                throw timeoutOr(e);
+            }
         }
 
         /**
@@ -404,7 +629,15 @@ public final class TlsSocket {
                 if (eof) {
                     return false;
                 }
-                byte[] next = tls.read();
+                byte[] next;
+                try {
+                    next = tls.read();
+                } catch (IOException e) {
+                    // The blocking call the watchdog exists for: a peer that
+                    // accepts and then sends nothing wedges here, and this is
+                    // where its rescue surfaces.
+                    throw timeoutOr(e);
+                }
                 if (next == null) {
                     eof = true;
                     chunk = new byte[0];
