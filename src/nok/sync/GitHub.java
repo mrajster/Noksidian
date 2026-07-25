@@ -363,8 +363,18 @@ public final class GitHub {
 
     // Paths, not URLs: send() owns the base, because which base applies
     // depends on which transport ends up carrying the request.
+    //
+    // owner/repo go through urlEncodePath for the same reason branch() does at
+    // the two call sites above: they are free text typed into Settings, and on
+    // the direct transport nok.sys.Http writes the request line by hand. A
+    // value carrying a space or a CR/LF would otherwise land verbatim in
+    // "GET <target> HTTP/1.1" and split it into extra request lines - the
+    // MIDP HttpConnection validated the target for us on the bridge path, and
+    // hand-rolled framing gave that guard up. A legitimate owner or repo name
+    // is A-Za-z0-9 - _ . only, all of which urlEncodePath passes through
+    // unchanged, so nothing that works today changes shape.
     private String repoPath() {
-        return "/repos/" + owner() + "/" + repo();
+        return "/repos/" + Path.urlEncodePath(owner()) + "/" + Path.urlEncodePath(repo());
     }
 
     private String contentsPath(String path) {

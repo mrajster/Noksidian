@@ -225,6 +225,20 @@ public final class TestX509 {
             byte[] spki, String issuerCn, PrivateKey issuerKey,
             String sigAlg, byte[] sigOid, String notBefore, String notAfter)
             throws Exception {
+        byte[] san = (sanDns == null) ? new byte[0]
+                : extn(OID_SAN, false, tlv(0x30, tlv(0x82, ascii(sanDns))));
+        return makeCertExt(subjectCn, san, ca, ku, spki, issuerCn, issuerKey,
+                sigAlg, sigOid, notBefore, notAfter);
+    }
+
+    /** As makeCertRaw, but with the whole subjectAltName EXTENSION supplied
+     *  verbatim (empty for "no extension"), so a test can express a SAN
+     *  carrying something other than a dNSName - which is the one case the
+     *  sanDns String argument above cannot reach. */
+    static byte[] makeCertExt(String subjectCn, byte[] san, int ca, int ku,
+            byte[] spki, String issuerCn, PrivateKey issuerKey,
+            String sigAlg, byte[] sigOid, String notBefore, String notAfter)
+            throws Exception {
         byte[] algId = tlv(0x30, concat(new byte[][] {
             tlv(0x06, sigOid), new byte[] { 0x05, 0x00 } }));
         // 13 characters is a UTCTime, 15 a GeneralizedTime; both appear in
@@ -243,8 +257,6 @@ public final class TestX509 {
         }
         byte[] bc = extn(OID_BASIC, true, bcVal);
         byte[] kuExt = (ku == KU_NONE) ? new byte[0] : extn(OID_KU, true, keyUsage(ku));
-        byte[] san = (sanDns == null) ? new byte[0]
-                : extn(OID_SAN, false, tlv(0x30, tlv(0x82, ascii(sanDns))));
         byte[] exts = tlv(0xa3, tlv(0x30, concat(new byte[][] { bc, kuExt, san })));
 
         byte[] tbs = tlv(0x30, concat(new byte[][] {
@@ -564,8 +576,9 @@ public final class TestX509 {
                 "sha256 signature labelled sha384 rejected");
 
         // A genuinely valid sha512WithRSAEncryption signature. The suite is
-        // sha1/sha256/sha384 only, and an algorithm this code cannot compute
-        // must be refused, never treated as some other algorithm.
+        // sha256/sha384 only (see sha1Refused for the third OID that used to
+        // be here), and an algorithm this code cannot compute must be refused,
+        // never treated as some other algorithm.
         byte[] sha512Oid = {
             0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0d };
         byte[] unsupported = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
@@ -591,6 +604,215 @@ public final class TestX509 {
         unitExponentForgery(rootKp, eeKp, synthRoot, nb, na);
         signatureMalleability(rootKp, eeKp, nb, na);
         badKeys(rootKp, nb, na);
+        keyBounds(rootKp, nb, na);
+        modexpDos(rootKp, eeKp, synthRoot, nb, na);
+        sha1Refused(rootKp, midKp, eeKp, synthRoot, nb, na);
+        sanWithoutDnsName(rootKp, eeKp, synthRoot, nb, na);
+    }
+
+    // ---- 5. key-size bounds: the unauthenticated-modexp DoS ---------------
+
+    /**
+     * The ceilings publicKey() puts on a public key. They are not correctness
+     * checks - a 8192-bit key is perfectly valid RSA - but cost checks, and
+     * the only ones there are: verifiedBy runs a modexp on a certificate that
+     * nothing has authenticated yet, and modexp costs O(exponent bits *
+     * modulus bits^2).
+     *
+     * The accept cases matter as much as the reject ones. 512 octets is the
+     * live GitHub leaf and the pinned root, so a bound set one byte lower
+     * would break the real chain, which is worse than the bug.
+     */
+    static void keyBounds(KeyPair rootKp, String nb, String na) throws Exception {
+        byte[] e = { 0x01, 0x00, 0x01 };
+        check(X509.MAX_MODULUS == 512 && X509.MAX_EXPONENT == 4, "bounds are 4096-bit / 32-bit");
+
+        check(X509.parse(keyCert(rootKp, modulus(512), e, nb, na)).modulus.length == 512,
+                "4096-bit modulus accepted");
+        checkThrows(keyCert(rootKp, modulus(513), e, nb, na), "4104-bit modulus rejected");
+        checkThrows(keyCert(rootKp, modulus(2048), e, nb, na), "16384-bit modulus rejected");
+
+        byte[] n2048 = modulus(256);
+        byte[] e4 = { 0x01, 0x00, 0x00, 0x01 };
+        check(X509.parse(keyCert(rootKp, n2048, e4, nb, na)).pubExp.length == 4,
+                "4-octet exponent accepted");
+        // A leading 0x00 pad is stripped by positive(), so 65537 written in
+        // five octets is still a three-octet exponent and must still be fine.
+        byte[] padded = { 0x00, 0x00, 0x01, 0x00, 0x01 };
+        check(X509.parse(keyCert(rootKp, n2048, padded, nb, na)).pubExp.length == 3,
+                "leading zeros do not count against the exponent bound");
+        byte[] e5 = { 0x01, 0x00, 0x00, 0x00, 0x01 };
+        checkThrows(keyCert(rootKp, n2048, e5, nb, na), "5-octet exponent rejected");
+        byte[] eHuge = modulus(256);
+        checkThrows(keyCert(rootKp, n2048, eHuge, nb, na), "2048-bit exponent rejected");
+
+        // An even exponent is not invertible mod phi(n), so it cannot be an
+        // RSA public exponent at all - but it is a perfectly good way to spend
+        // the same arithmetic.
+        byte[] even = { 0x01, 0x00, 0x02 };
+        checkThrows(keyCert(rootKp, n2048, even, nb, na), "even exponent rejected");
+        checkThrows(keyCert(rootKp, n2048, new byte[] { 0x02 }, nb, na), "e = 2 rejected");
+        checkThrows(keyCert(rootKp, n2048, new byte[] { 0x01 }, nb, na), "e = 1 rejected");
+        checkThrows(keyCert(rootKp, n2048, new byte[] { 0x00 }, nb, na), "e = 0 rejected");
+        // e = 3 is weak but legal and real certificates carry it; the bound
+        // must not quietly become "65537 only".
+        check(X509.parse(keyCert(rootKp, n2048, new byte[] { 0x03 }, nb, na)).pubExp[0] == 3,
+                "e = 3 still accepted");
+    }
+
+    /** len octets of DER INTEGER content that read as a positive number with
+     *  no leading zeros and an odd low byte: usable as either a modulus or an
+     *  exponent, so one helper covers both bounds. */
+    static byte[] modulus(int len) {
+        byte[] m = new byte[len];
+        m[0] = 0x11;
+        m[len - 1] = 0x11;
+        return m;
+    }
+
+    /** A minimal end-entity certificate carrying exactly the (n, e) given. */
+    static byte[] keyCert(KeyPair signer, byte[] n2, byte[] e, String nb, String na)
+            throws Exception {
+        return makeCertRaw("Key", null, NOT_CA, KU_EE, spkiRaw(OID_RSA_ENC, n2, e),
+                "Synth Root", signer.getPrivate(), "SHA256withRSA", OID_SHA256_RSA, nb, na);
+    }
+
+    /**
+     * The measured attack, end to end and on the clock.
+     *
+     * A certificate declaring a 16384-bit modulus AND a 16384-bit exponent is
+     * under 5KB of DER - far inside TlsClient's MAX_HANDSHAKE_MSG - and is
+     * reachable before anything has been authenticated, because verifyChain
+     * calls c[0].verifiedBy(c[1]) with c[1] straight off the wire and needs
+     * only that it asserts CA:TRUE and keyCertSign. On this desktop JVM that
+     * single modexp measured 157 SECONDS; the E71 is roughly two orders of
+     * magnitude slower, and there is no timeout anywhere in the handshake. So
+     * the assertion here is not just "rejected" but "rejected without doing
+     * the arithmetic" - a version that still ran the modexp and then refused
+     * the answer would fix nothing.
+     *
+     * The signature is spliced to the hostile modulus length on purpose:
+     * verifiedBy returns early unless signature.length == k, so a chain with
+     * a normal 256-byte signature would never reach the modexp and would
+     * "pass" this test against the unfixed code.
+     */
+    static void modexpDos(KeyPair rootKp, KeyPair eeKp, byte[] synthRoot, String nb, String na)
+            throws Exception {
+        byte[] huge = modulus(2048);
+        byte[] hugeCa = makeCertRaw("Huge CA", null, CA_ANY, KU_CA,
+                spkiRaw(OID_RSA_ENC, huge, huge), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(hugeCa.length < 7000, "the hostile CA really is only a few KB");
+
+        byte[] leaf = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "Huge CA", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        // 2048 octets, below the modulus (which starts 0x11) so the "s < n"
+        // range check does not short-circuit the modexp either.
+        byte[] sig = new byte[2048];
+        sig[0] = 0x01;
+        for (int i = 1; i < sig.length; i++) {
+            sig[i] = (byte) 0xff;
+        }
+        byte[] forged = spliceSignature(leaf, 256, sig);
+
+        long t0 = System.currentTimeMillis();
+        check(!X509.verifyChain(new byte[][] { forged, hugeCa }, synthRoot,
+                "api.github.com", NOW), "16384-bit key/exponent chain rejected");
+        long dt = System.currentTimeMillis() - t0;
+        // Generous by a factor of ~30 against the 157s this used to take: the
+        // claim being made is "no modexp ran", not a benchmark.
+        check(dt < 5000L, "...and rejected without doing the arithmetic (" + dt + " ms)");
+    }
+
+    // ---- 6. SHA-1 is refused for certificate signatures --------------------
+
+    static final byte[] OID_SHA1_RSA = {
+        0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x05 };
+
+    /**
+     * sha1WithRSAEncryption, signed for real by the desktop JDK so that
+     * nothing about these certificates is wrong except the algorithm.
+     * Chosen-prefix SHA-1 collisions have been practical since 2020 and the
+     * classic rogue-CA construction (Sotirov et al., 2008) is exactly a
+     * colliding pair of certificates under one CA signature. The live GitHub
+     * chain is sha256 + sha384 under the pinned root, so this costs nothing.
+     */
+    static void sha1Refused(KeyPair rootKp, KeyPair midKp, KeyPair eeKp,
+            byte[] synthRoot, String nb, String na) throws Exception {
+        byte[] sha1Ca = makeCert("SHA1 CA", null, CA_ANY, KU_CA,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA1withRSA", OID_SHA1_RSA, nb, na);
+        byte[] sha1Leaf = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "SHA1 CA", midKp.getPrivate(),
+                "SHA1withRSA", OID_SHA1_RSA, nb, na);
+
+        X509 ca = X509.parse(sha1Ca);
+        // Parsing still works - the refusal is a verification policy, not a
+        // parse failure, so the assertions below cannot be passing for an
+        // unrelated reason.
+        check(ca.isCa && ca.keyCertSign, "the sha1 CA is otherwise a valid issuer");
+        check(contains(X509.parse(sha1Leaf).sanDns, "api.github.com"), "the sha1 leaf parses");
+        check(!X509.parse(sha1Leaf).verifiedBy(ca), "sha1WithRSA signature refused");
+        check(!X509.parse(sha1Ca).verifiedBy(X509.parse(synthRoot)),
+                "sha1WithRSA refused for an intermediate too");
+        check(!X509.verifyChain(new byte[][] { sha1Leaf, sha1Ca }, synthRoot,
+                "api.github.com", NOW), "sha1-signed chain rejected");
+
+        // Control: the same subjects, the same keys, sha256 instead. Its
+        // acceptance proves the rejections above were the algorithm.
+        byte[] ca256 = makeCert("SHA1 CA", null, CA_ANY, KU_CA,
+                midKp.getPublic(), "Synth Root", rootKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        byte[] leaf256 = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
+                eeKp.getPublic(), "SHA1 CA", midKp.getPrivate(),
+                "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(X509.verifyChain(new byte[][] { leaf256, ca256 }, synthRoot,
+                "api.github.com", NOW), "the same chain signed sha256 is accepted");
+    }
+
+    // ---- 7. a present SAN suppresses the CN, whatever it carries -----------
+
+    /**
+     * RFC 6125 6.4.4: once a subjectAltName extension is present it is
+     * authoritative and the CN must be ignored - including when the extension
+     * carries no dNSName at all. Keying that on "sanDns is non-empty" instead
+     * lets a leaf whose SAN holds only an iPAddress fall through to a CN of
+     * api.github.com and match it.
+     */
+    static void sanWithoutDnsName(KeyPair rootKp, KeyPair eeKp, byte[] synthRoot,
+            String nb, String na) throws Exception {
+        byte[] spki = eeKp.getPublic().getEncoded();
+        // GeneralNames holding one iPAddress ([7] IMPLICIT OCTET STRING).
+        byte[] ipSan = extn(OID_SAN, false, tlv(0x30, tlv(0x87, new byte[] { 1, 2, 3, 4 })));
+        byte[] cert = makeCertExt("api.github.com", ipSan, NOT_CA, KU_EE, spki,
+                "Synth Root", rootKp.getPrivate(), "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        X509 c = X509.parse(cert);
+        check(c.sanPresent, "SAN extension seen even with no dNSName in it");
+        check(c.sanDns != null && c.sanDns.length == 0, "iPAddress is not folded into sanDns");
+        check("api.github.com".equals(c.subjectCN), "the CN really does say api.github.com");
+        check(!X509.hostMatches("api.github.com", c), "a present SAN suppresses the CN");
+        check(!X509.verifyChain(new byte[][] { cert }, synthRoot, "api.github.com", NOW),
+                "iPAddress-only-SAN chain rejected");
+
+        // An EMPTY GeneralNames is present too - the check is presence of the
+        // extension, not of any particular content.
+        byte[] emptySan = extn(OID_SAN, false, tlv(0x30, new byte[0]));
+        X509 empty = X509.parse(makeCertExt("api.github.com", emptySan, NOT_CA, KU_EE, spki,
+                "Synth Root", rootKp.getPrivate(), "SHA256withRSA", OID_SHA256_RSA, nb, na));
+        check(empty.sanPresent && empty.sanDns.length == 0, "an empty SAN is still present");
+        check(!X509.hostMatches("api.github.com", empty), "an empty SAN suppresses the CN");
+
+        // Control: strip the extension and the CN is consulted again, which is
+        // what proves the two rejections above were the SAN's presence and not
+        // something about these certificates.
+        byte[] noSan = makeCertExt("api.github.com", new byte[0], NOT_CA, KU_EE, spki,
+                "Synth Root", rootKp.getPrivate(), "SHA256withRSA", OID_SHA256_RSA, nb, na);
+        check(!X509.parse(noSan).sanPresent, "no SAN extension, no sanPresent");
+        check(X509.hostMatches("api.github.com", X509.parse(noSan)),
+                "the CN is still used when there is no SAN at all");
+        check(X509.verifyChain(new byte[][] { noSan }, synthRoot, "api.github.com", NOW),
+                "and such a chain still verifies");
     }
 
     /**
@@ -611,17 +833,29 @@ public final class TestX509 {
         byte[] caE1 = makeCertRaw("Weak CA", null, CA_ANY, KU_CA, weakSpki,
                 "Synth Root", rootKp.getPrivate(),
                 "SHA256withRSA", OID_SHA256_RSA, nb, na);
-        X509 ca = X509.parse(caE1);
-        check(ca.pubExp.length == 1 && ca.pubExp[0] == 1, "e = 1 key parsed");
-        check(ca.isCa && ca.keyCertSign, "e = 1 CA is otherwise a valid issuer");
+        // publicKey() now refuses e < 3 outright, so such a certificate never
+        // becomes an X509 at all - the earliest possible rejection, and one
+        // that costs no arithmetic. It is otherwise entirely legitimate:
+        // correctly signed by the pinned root, CA:TRUE, keyCertSign.
+        checkThrows(caE1, "e = 1 CA rejected at parse");
 
         byte[] victim = makeCert("api.github.com", "api.github.com", NOT_CA, KU_EE,
                 eeKp.getPublic(), "Weak CA", rootKp.getPrivate(),
                 "SHA256withRSA", OID_SHA256_RSA, nb, na);
-        int k = ca.modulus.length;
+        X509 root = X509.parse(synthRoot);
+        int k = root.modulus.length;
+        check(X509.parse(victim).verifiedBy(root),
+                "control: the victim really is signed by that modulus");
         byte[] forged = spliceSignature(victim, k,
                 pkcs1Sha256Block(X509.parse(victim).tbs, k));
-        check(!X509.parse(forged).verifiedBy(ca), "e = 1 forgery rejected");
+        // The same degenerate key handed straight to verifiedBy, which is
+        // where the forgery is actually stopped. X509's fields are public, so
+        // parse is not the only way one can arrive there, and verifiedBy is
+        // the method that must not be talked into accepting a block it was
+        // handed rather than one it computed.
+        X509 weak = X509.parse(synthRoot);
+        weak.pubExp = new byte[] { 1 };
+        check(!X509.parse(forged).verifiedBy(weak), "e = 1 forgery rejected");
         check(!X509.verifyChain(new byte[][] { forged, caE1 }, synthRoot,
                 "api.github.com", NOW), "e = 1 forged chain rejected");
     }

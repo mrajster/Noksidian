@@ -492,6 +492,17 @@ public final class Http {
      */
     private static byte[] buildRequest(String method, String target, String hostHeader,
             Hashtable headers, byte[] body) throws IOException {
+        // Same guard as the header check below, applied to the request line
+        // itself. It is framed by two spaces and terminated by CRLF, so a
+        // method or target carrying a space, a CR or an LF does not merely
+        // look wrong - it splits the line, and everything after the split is
+        // read by the server as another request. The paths this app builds are
+        // percent-encoded (nok.core.Path.urlEncodePath) and cannot contain
+        // any of those, but that is a property of the caller, and this is the
+        // layer that HttpConnection used to police on the bridge path.
+        if (!requestLineSafe(method) || !requestLineSafe(target)) {
+            throw new IOException("direct: illegal request line");
+        }
         StringBuffer sb = new StringBuffer(256);
         sb.append(method).append(' ').append(target).append(" HTTP/1.1\r\n");
         sb.append("Host: ").append(hostHeader).append("\r\n");
@@ -547,6 +558,26 @@ public final class Http {
                 || "connection".equalsIgnoreCase(name)
                 || "content-length".equalsIgnoreCase(name)
                 || "transfer-encoding".equalsIgnoreCase(name);
+    }
+
+    /**
+     * True when s is non-empty and made only of visible ASCII (0x21..0x7E),
+     * which is exactly what RFC 7230 allows in a method or an origin-form
+     * request target. Stricter than hasCtl on purpose: a space is not a
+     * control character but is what delimits the three fields of the request
+     * line, so it has to be refused here too.
+     */
+    private static boolean requestLineSafe(String s) {
+        if (s == null || s.length() == 0) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x21 || c > 0x7e) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** True when s carries a control character, i.e. cannot go in a header. */

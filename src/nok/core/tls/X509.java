@@ -3,7 +3,6 @@ package nok.core.tls;
 import java.util.Vector;
 
 import nok.core.BigInt;
-import nok.core.Sha1;
 import nok.core.Sha256;
 import nok.core.Sha384;
 import nok.core.Utf8;
@@ -15,19 +14,22 @@ import nok.core.Utf8;
  * everything below is written to fail closed.
  *
  * WHAT IS ENFORCED (verifyChain):
- *   - the leaf's name matches the host being contacted (SAN dNSName first,
- *     subject CN only when there is no SAN at all);
+ *   - the leaf's name matches the host being contacted (SAN dNSName only when
+ *     a subjectAltName extension is present at all, subject CN otherwise);
  *   - every certificate is signed by the next one, and the last presented
  *     certificate is signed by (or IS) the pinned root - a chain reaching any
  *     other CA, however genuine, is rejected, which is the entire point of
  *     pinning;
+ *   - every signature is sha256WithRSA or sha384WithRSA; SHA-1 is refused
+ *     outright (see verifiedBy);
  *   - every issuer carries basicConstraints CA:TRUE and, if it states a
  *     keyUsage at all, keyCertSign, and its pathLenConstraint covers the
  *     number of intermediates below it;
  *   - the whole chain is inside its validity window at `now`, unless the
  *     device clock is unset (see clockSkipped);
- *   - the chain is at most MAX_CHAIN long, so a hostile peer cannot bill us
- *     for unbounded 4096-bit modexps.
+ *   - the chain is at most MAX_CHAIN long and every key in it is inside
+ *     MAX_MODULUS/MAX_EXPONENT (see publicKey), so a hostile peer cannot bill
+ *     us for unbounded modexps.
  *
  * The CA:TRUE check is not decoration. Without it, anyone holding ANY
  * end-entity certificate issued under the pinned root - trivially purchased -
@@ -52,13 +54,20 @@ public final class X509 {
     /** Longest certificate list this will look at, presented chain only. */
     public static final int MAX_CHAIN = 10;
 
+    /**
+     * Ceilings on an RSA public key, in octets: 4096-bit modulus, 32-bit
+     * exponent. Both are cost bounds, not correctness ones - see publicKey.
+     */
+    public static final int MAX_MODULUS = 512;
+    public static final int MAX_EXPONENT = 4;
+
     // AlgorithmIdentifier OIDs, DER contents only (no 06 xx tag/length).
+    // sha1WithRSAEncryption (1.2.840.113549.1.1.5) is deliberately absent; see
+    // verifiedBy.
     private static final byte[] OID_SHA256_RSA = {
         0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0b };
     private static final byte[] OID_SHA384_RSA = {
         0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0c };
-    private static final byte[] OID_SHA1_RSA = {
-        0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x05 };
     private static final byte[] OID_RSA_ENC = {
         0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x01 };
 
@@ -79,9 +88,6 @@ public final class X509 {
     private static final byte[] PRE_SHA384 = {
         0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, (byte) 0x86, 0x48, 0x01,
         0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30 };
-    private static final byte[] PRE_SHA1 = {
-        0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a,
-        0x05, 0x00, 0x04, 0x14 };
 
     private static final String[] NO_NAMES = new String[0];
 
@@ -107,6 +113,11 @@ public final class X509 {
     /** dNSName entries of the subjectAltName extension; never null, empty
      *  when the extension is absent. */
     public String[] sanDns = NO_NAMES;
+    /** True when a subjectAltName extension was present, whatever it held.
+     *  Tracked separately from sanDns because a SAN carrying only iPAddress or
+     *  otherName entries leaves sanDns empty yet still suppresses the CN
+     *  fallback (RFC 6125 6.4.4) - see hostMatches. */
+    public boolean sanPresent;
     /** Validity window as epoch milliseconds, UTC. */
     public long notBefore;
     public long notAfter;
@@ -236,6 +247,36 @@ public final class X509 {
         if (modulus.length < 64) {
             throw new TlsException("X509: RSA modulus too small");
         }
+        // The upper bounds are a DENIAL-OF-SERVICE guard, not a correctness
+        // one, and they are the only one there is: verifiedBy runs a modexp on
+        // a chain that is still entirely unauthenticated (verifyChain calls
+        // c[0].verifiedBy(c[1]) with c[1] straight off the wire), and modexp
+        // costs O(exponent bits * modulus bits^2). A certificate declaring a
+        // 16384-bit modulus and a 16384-bit exponent - under 7KB of DER, well
+        // inside MAX_HANDSHAKE_MSG - measured 157 SECONDS on a desktop JVM, so
+        // on the E71 it would pin the CPU and the radio until the battery gave
+        // out. There is no timeout anywhere below this line to stop it.
+        //
+        // Nothing real comes close: the pinned root and GitHub's leaf are both
+        // 4096-bit with e = 65537, i.e. 512 and 3 octets. A key past these
+        // bounds is refused before any arithmetic touches it.
+        if (modulus.length > MAX_MODULUS) {
+            throw new TlsException("X509: RSA modulus too large");
+        }
+        if (pubExp.length > MAX_EXPONENT) {
+            throw new TlsException("X509: RSA exponent too large");
+        }
+        // e must be odd (an even exponent is not invertible mod phi(n), so it
+        // cannot be an RSA public exponent at all) and at least 3: with e = 1
+        // the "signature" IS the encoded block, so anyone could mint one. Both
+        // are cheap to state here, and stating them makes the whole exponent
+        // range this class will ever exponentiate a legitimate one.
+        if ((pubExp[pubExp.length - 1] & 1) == 0) {
+            throw new TlsException("X509: even RSA exponent");
+        }
+        if (pubExp.length == 1 && (pubExp[0] & 0xff) < 3) {
+            throw new TlsException("X509: RSA exponent too small");
+        }
     }
 
     /** DER INTEGER contents as an unsigned big-endian magnitude. A leading
@@ -301,6 +342,9 @@ public final class X509 {
             }
             byte[] v = e.readValue(Asn1.TAG_OCTET_STRING);
             if (eq(oid, OID_SAN)) {
+                // Set before parsing, so a SAN this code cannot make anything
+                // of still counts as present and still suppresses the CN.
+                sanPresent = true;
                 subjectAltName(v);
             } else if (eq(oid, OID_BASIC)) {
                 basicConstraints(v);
@@ -452,6 +496,16 @@ public final class X509 {
      * looking prefix and ends in attacker-chosen garbage the parser ignores.
      * Nothing is parsed out of the RSA result here; it is only ever compared.
      *
+     * SHA-256 and SHA-384 only. sha1WithRSAEncryption is NOT accepted: chosen
+     * prefix SHA-1 collisions have been practical since 2020, and the classic
+     * rogue-CA construction (Sotirov et al., 2008) is exactly a colliding pair
+     * of certificates under one CA signature. Nothing in this deployment needs
+     * it - GitHub's chain is a sha256 leaf under two sha384 intermediates
+     * under the pinned root - so accepting it would buy a forgery avenue and
+     * no compatibility at all. nok.core.Sha1 stays in the build regardless:
+     * the negotiated cipher suite's record MAC is HMAC-SHA1, which is a
+     * separate matter (an HMAC does not rest on collision resistance).
+     *
      * Returns false, never throws: an unverifiable certificate is a policy
      * outcome, not an exception, and every caller here treats it as fatal.
      */
@@ -461,7 +515,10 @@ public final class X509 {
             return false;
         }
         // e < 3 is a broken key: with e = 1 the "signature" is the block
-        // itself, so anyone could mint one.
+        // itself, so anyone could mint one. publicKey() now refuses such a key
+        // at parse time, so this is unreachable for a parsed certificate; it
+        // stays because the fields above are public and this method is the one
+        // that must not be talked into a forgery.
         if (issuer.pubExp.length == 1 && (issuer.pubExp[0] & 0xff) < 3) {
             return false;
         }
@@ -473,9 +530,6 @@ public final class X509 {
         } else if (eq(sigAlgOid, OID_SHA384_RSA)) {
             prefix = PRE_SHA384;
             hash = Sha384.hash(tbs);
-        } else if (eq(sigAlgOid, OID_SHA1_RSA)) {
-            prefix = PRE_SHA1;
-            hash = Sha1.hash(tbs);
         } else {
             return false;
         }
@@ -512,9 +566,17 @@ public final class X509 {
 
     /**
      * RFC 6125 style match of host against the leaf's names: the dNSName SANs
-     * when there is at least one, otherwise the subject CN. Once a SAN exists
-     * the CN is ignored entirely - a certificate for one host must not be
-     * usable for another just because its CN says so.
+     * when a subjectAltName extension is present, otherwise the subject CN. A
+     * certificate for one host must not be usable for another just because its
+     * CN says so.
+     *
+     * RFC 6125 6.4.4: a PRESENT subjectAltName is authoritative and the CN
+     * must then be ignored - even when the extension carries no dNSName at
+     * all. Keying that on sanDns being non-empty instead (which is the easy
+     * mistake) would mean a leaf whose SAN holds only an iPAddress falls
+     * through to a CN of "api.github.com" and matches. No CA under the pinned
+     * root issues such a certificate today, so this is hardening; sanPresent
+     * is what makes it hold whatever the SAN contains.
      */
     public static boolean hostMatches(String host, X509 leaf) {
         if (host == null || leaf == null) {
@@ -524,7 +586,10 @@ public final class X509 {
         if (h.length() == 0) {
             return false;
         }
-        if (leaf.sanDns != null && leaf.sanDns.length > 0) {
+        if (leaf.sanPresent) {
+            if (leaf.sanDns == null) {
+                return false;
+            }
             for (int i = 0; i < leaf.sanDns.length; i++) {
                 if (nameMatches(h, leaf.sanDns[i])) {
                     return true;
