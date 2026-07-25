@@ -446,6 +446,24 @@ openssl x509 -in res/tls/usertrust-rsa-root.der -inform DER -noout -fingerprint 
 
 **Alerts:** any record of type 21 during the flow is an Alert; decode `level(1) level, desc(1)` and throw `TlsException("alert " + desc)`.
 
+**GROUND TRUTH — captured from a real api.github.com handshake on this exact suite (2026-07-25).**
+The observed message sequence is precisely the flow above, and it rules out three things the
+implementer would otherwise have to defend against:
+```
+>>> ClientHello       0x008b        <<< ServerHello       0x003d
+<<< Certificate       0x13f6        <<< ServerHelloDone   0x0004
+>>> ClientKeyExchange 0x0206        >>> ChangeCipherSpec   0x01
+>>> Finished          0x0010        <<< ChangeCipherSpec   0x01
+<<< Finished          0x0010
+```
+- **No ServerKeyExchange and no CertificateRequest** — confirming static RSA; treat either as a
+  protocol error exactly as the plan says.
+- **No NewSessionTicket, and Session-ID is empty** — so session resumption never has to be handled.
+- `ClientKeyExchange` is 0x206 = 4 (handshake header) + 2 (length) + **512** bytes of RSA
+  ciphertext, independently confirming the 4096-bit leaf modulus and therefore the modexp cost.
+- `Finished` is 0x10 = 4 + **12** bytes of verify_data, confirming the PRF output length.
+- Server reports "Secure Renegotiation IS supported" (it honours the SCSV) and `Compression: NONE`.
+
 - [ ] **Step 1:** Write `test/TestTlsClient.java` for the deterministic MATH pieces only (the full socket handshake is Task 12's live test): given fixed `preMaster`, `clientRandom`, `serverRandom`, assert `master`/`keyBlock` slices match a reference computed with the JCA `TlsPrf`-equivalent (or precomputed constants captured from a real handshake via `SSLKEYLOGFILE` on a desktop `openssl`); assert PKCS#1 v1.5 `EM` structure is well-formed (starts `00 02`, has a `00` separator, decrypts back under a JCA RSA private key to the premaster). Add to `test.sh`.
 - [ ] **Step 2:** Run, verify FAIL.
 - [ ] **Step 3:** Implement `TlsClient`.
