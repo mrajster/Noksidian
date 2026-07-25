@@ -29,14 +29,24 @@ package nok.core;
  *
  * Byte-exactness is pinned by RFC 4231 cases 1-4 (plus the long-key case 6, which
  * is the only one that exercises the key-folding branch below) in test/TestSha.java.
+ *
+ * sha1() below is the same construction over Sha1 instead of Sha256, added for
+ * the native-TLS client: TLS_RSA_WITH_AES_128_CBC_SHA MACs every record with
+ * HMAC-SHA1 (RFC 5246 6.2.3.2). SHA-1 and SHA-256 share the same 64-byte block
+ * size, so BLOCK is reused unchanged; only the digest size (20 vs 32 bytes) and
+ * the class doing the hashing differ. sha256() above is untouched by this.
+ * Byte-exactness for sha1() is pinned by RFC 2202 cases 1-3 plus a long-key and
+ * an empty-key edge in test/TestHmacSha1.java.
  */
 public final class Hmac {
 
     /**
-     * RFC 2104's B: SHA-256's *compression block* size, not its 32-byte digest
-     * size. The pads are built to B, so a 32-byte macKey gets zero-padded out to
-     * 64 here; getting this wrong yields plausible-looking but non-interoperable
-     * tags that tools/nokcrypt.py would reject.
+     * RFC 2104's B: the underlying hash's *compression block* size, not its
+     * digest size. The pads are built to B, so a 32-byte (or 20-byte, for SHA-1)
+     * macKey gets zero-padded out to 64 here; getting this wrong yields
+     * plausible-looking but non-interoperable tags that tools/nokcrypt.py would
+     * reject. SHA-1 and SHA-256 happen to share this same block size, so both
+     * sha256() and sha1() below use the one constant.
      */
     private static final int BLOCK = 64;
 
@@ -73,6 +83,34 @@ public final class Hmac {
         inner.update(msg, 0, msg.length);
         byte[] ih = inner.digest();
         Sha256 outer = new Sha256();
+        outer.update(opad, 0, BLOCK);
+        outer.update(ih, 0, ih.length);
+        return outer.digest();
+    }
+
+    /** HMAC-SHA1(key, msg) -> 20 bytes. Same construction as sha256(), over Sha1. */
+    public static byte[] sha1(byte[] key, byte[] msg) {
+        // Over-long keys are folded with H so they fit a block. Short keys are only
+        // read from, never written, so k may safely alias the caller's array - see
+        // sha256() above for why that matters.
+        byte[] k = key;
+        if (k.length > BLOCK) {
+            k = Sha1.hash(k);
+        }
+        byte[] ipad = new byte[BLOCK];
+        byte[] opad = new byte[BLOCK];
+        for (int i = 0; i < BLOCK; i++) {
+            int b = (i < k.length) ? (k[i] & 0xff) : 0;
+            ipad[i] = (byte) (b ^ 0x36);
+            opad[i] = (byte) (b ^ 0x5c);
+        }
+        // Two separate instances: Sha1.digest() finalizes and the instance cannot
+        // be reset, so the inner and outer hashes cannot share one.
+        Sha1 inner = new Sha1();
+        inner.update(ipad, 0, BLOCK);
+        inner.update(msg, 0, msg.length);
+        byte[] ih = inner.digest();
+        Sha1 outer = new Sha1();
         outer.update(opad, 0, BLOCK);
         outer.update(ih, 0, ih.length);
         return outer.digest();

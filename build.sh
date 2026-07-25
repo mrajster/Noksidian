@@ -88,6 +88,14 @@ cp -r res/emoji build/pre/emoji
 # "/emoji/index.bin" and the Viewer can decode "/emoji/pN.png". Kept out of
 # build/classes for the same reason as the icon: it is a resource, not code, so
 # it must not pass through ProGuard's shrinker/preverifier as an input.
+cp -r res/tls build/pre/tls
+# The pinned CA root (USERTrust RSA, valid to 2038) rides along the same way, as
+# "/tls/usertrust-rsa-root.der". It is the ONLY trust anchor the native TLS
+# client has: there is no system trust store to fall back on, so a jar built
+# without this file cannot validate api.github.com and the direct path stays
+# off. GitHub's static-RSA chain terminates at this root; the leaf and the two
+# Sectigo intermediates are verified against it at handshake time, never pinned
+# themselves (the leaf rotates roughly every 90 days).
 cat > build/MANIFEST.MF <<EOF
 MIDlet-1: Noksidian, /icon.png, nok.NoksidianMIDlet
 MIDlet-Name: Noksidian

@@ -58,7 +58,7 @@ find test -name '*.java' >> build/testsources.txt
 # TestVault is run with no arguments on purpose: argument-less means "run the
 # suites", whereas TestVault's main also has an interop CLI mode (desc/enc/
 # enciv/dec) used to cross-check the hand-rolled AES/PBKDF2 against Python.
-for T in TestBase64Json TestUtf8 TestCaps TestMd TestMdList TestMergePath TestSha TestAes TestVault TestImageNav TestEmoji; do
+for T in TestBase64Json TestUtf8 TestCaps TestMd TestMdList TestMergePath TestSha TestAes TestVault TestImageNav TestEmoji TestBigInt TestSha1 TestHmacSha1 TestSha384 TestAesCbc TestPrf TestEntropy TestAsn1; do
     # Same JDK 8 runtime as the compile, and a build/test:res classpath: no
     # CLDC jars, no dist/Noksidian.jar, so nothing can accidentally resolve
     # against a stale device build. res is on the path so TestEmoji's loader can

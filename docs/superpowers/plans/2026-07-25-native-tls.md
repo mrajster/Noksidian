@@ -325,7 +325,19 @@ public class TestBigInt {
 
 **PKCS#1 v1.5 DigestInfo prefixes (prepend to the raw hash inside the padded block):**
 - SHA-256: `30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20` + 32-byte hash
+- **SHA-384: `30 41 30 0d 06 09 60 86 48 01 65 03 04 02 02 05 00 04 30` + 48-byte hash**
 - SHA-1: `30 21 30 09 06 05 2b 0e 03 02 1a 05 00 04 14` + 20-byte hash
+
+**PLAN CORRECTION (2026-07-25, from measuring the live chain — SHA-384 is REQUIRED, not optional).**
+The captured chain is signed with MIXED algorithms: the leaf `*.github.com` is
+`sha256WithRSAEncryption`, but BOTH intermediates (Sectigo CA DV R36 and Sectigo Root R46) are
+`sha384WithRSAEncryption`. Verifying up to the pinned USERTrust root therefore needs SHA-384, so
+`src/nok/core/Sha384.java` (SHA-512 core, SHA-384 IV, truncated to 48 bytes) is an additional
+required primitive — added as Task 2b, and `verifiedBy` must dispatch on the signature OID across
+sha256/sha384/sha1. Verified with `openssl verify -CAfile <pinned root> -untrusted <intermediates>
+<leaf>` => `OK`, so the pin target itself is confirmed correct.
+Leaf facts also measured: 4096-bit RSA key; SANs `DNS:*.github.com, DNS:github.com` (so
+`hostMatches` must accept `api.github.com` via the wildcard).
 
 **Test strategy — oracle against JCA:** in the desktop test, generate an RSA keypair with `java.security.KeyPairGenerator`, self-sign a tiny certificate-like structure OR (simpler and more faithful) sign a known `tbs` blob with `Signature.getInstance("SHA256withRSA")`, then assert `X509.verifiedBy` accepts the real signature and rejects a bit-flipped one. Additionally, unit-test `hostMatches` with the wildcard cases above. Use the REAL bundled root (after Task 9) plus a captured GitHub chain fixture for an end-to-end `verifyChain` test (store the DER chain under `test/fixtures/`).
 

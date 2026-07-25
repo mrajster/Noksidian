@@ -1,0 +1,8 @@
+MIDlet-1: SocketProbe, , Probe
+MIDlet-Name: SocketProbe
+MIDlet-Vendor: winsucker
+MIDlet-Version: 1.0.0
+MIDlet-Jar-URL: SocketProbe.jar
+MIDlet-Jar-Size: 1848
+MicroEdition-Configuration: CLDC-1.1
+MicroEdition-Profile: MIDP-2.0
