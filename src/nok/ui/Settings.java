@@ -73,6 +73,12 @@ public final class Settings extends UiScreen
      *  can end up with an empty base URL. */
     private static final String API_DEFAULT = "https://api.github.com";
 
+    /** Where the direct-TLS leg always goes, mirroring GitHub's own
+     *  DIRECT_BASE (private there). Deliberately not the API URL row: that
+     *  leg verifies against a pinned root, so it only ever speaks to
+     *  api.github.com whatever an Enterprise user typed above. */
+    private static final String DIRECT_BASE = "https://api.github.com";
+
     // Choice tables. Each LABELS array is index-parallel with its VALS array:
     // choiceIdx indexes both, labels are shown, vals are what Config stores.
     // ON_OFF and OFF_ON exist as separate pairs so that each setting's own
@@ -813,6 +819,12 @@ public final class Settings extends UiScreen
         final String branch = pendingText("gh.branch", "main");
         final String token = pendingText("gh.token", "");
         final String api = pendingText("gh.api", API_DEFAULT);
+        // The transport is part of what is being tested: probing the bridge
+        // while the form on screen says "Direct GitHub: On" would report a
+        // success for something the user did not select, and direct-mode
+        // failures are silent everywhere else (see Fallback), so this is
+        // the only place they can surface at all.
+        final boolean direct = "1".equals(pendingChoice("gh.direct", "0"));
         // Snapshotting into finals is both a Java 1.3 requirement (an inner
         // class can only capture finals) and the reason the worker never
         // touches the rows Vector, which belongs to the event thread.
@@ -820,21 +832,23 @@ public final class Settings extends UiScreen
         repaint();
         new Thread(new Runnable() {
             public void run() {
-                String err;
+                String msg;
                 try {
-                    err = testConnection(owner, repo, branch, token, api);
+                    msg = testConnection(owner, repo, branch, token, api,
+                            direct);
                 } catch (Throwable t) {
                     // Belt and braces: testConnection already swallows
                     // everything, but an escaping Throwable here would kill
                     // the thread with testing stuck true and Test dead for
                     // the life of the screen.
-                    err = t.toString();
+                    msg = t.toString();
                 }
                 testing = false;
                 title = "Settings";
-                boolean ok = (err == null);
-                UiDialog.info(m, Settings.this, "Test",
-                        ok ? "Success! GitHub connection works." : err);
+                // testConnection words the whole verdict, success included:
+                // "it worked" is no longer one sentence once the bridge can
+                // have rescued a failed direct attempt.
+                UiDialog.info(m, Settings.this, "Test", msg);
             }
         }).start();
     }
@@ -855,14 +869,37 @@ public final class Settings extends UiScreen
         return def;
     }
 
+    /** Pending (on-screen) value of a choice row; falls back to def when the
+     *  row is absent. The choice twin of pendingText, and there for the same
+     *  reason: Test probes what the form currently shows, not Config. */
+    private String pendingChoice(String key, String def) {
+        for (int i = 0; i < rows.size(); i++) {
+            Row r = (Row) rows.elementAt(i);
+            if (r.type == T_CHOICE && key.equals(r.key)) {
+                return r.choiceVals[r.choiceIdx];
+            }
+        }
+        return def;
+    }
+
     /**
      * Connectivity/credentials check against explicit values (same
      * request and error mapping as GitHub.test(), which reads Config
-     * and therefore cannot test unsaved fields). Returns null on
-     * success, else a short error message. Never throws.
+     * and therefore cannot test unsaved fields). Returns the line the
+     * verdict dialog shows - success or failure, never null. Never throws.
+     *
+     * direct follows GitHub.send's rule: the direct-TLS leg first, the
+     * bridge whenever it throws. What it does not follow is Fallback, and
+     * not for want of trying - Fallback collapses the two legs into one
+     * Object and drops the direct failure on the floor, which is exactly
+     * right for a sync request and useless here, where WHICH leg answered
+     * (and why the other one did not) IS the result. Contorting it to smuggle
+     * that back out would change semantics nok.sync.GitHub depends on, so the
+     * two legs are spelled out below instead. Fallback's rule is copied, not
+     * modified: any Throwable from direct still means "try the bridge".
      */
     private static String testConnection(String owner, String repo,
-            String branch, String token, String api) {
+            String branch, String token, String api, boolean direct) {
         if (branch.length() == 0) {
             branch = "main";
         }
@@ -878,46 +915,118 @@ public final class Settings extends UiScreen
                 || token.length() == 0) {
             return "not configured (owner, repo and token required)";
         }
-        try {
-            // A branch read is the cheapest request that exercises all four
-            // things at once: reachability, token validity, repo visibility
-            // and the branch name. Only the branch is encoded (owner and repo
-            // cannot contain anything that needs it); urlEncodePath keeps the
-            // '/' of a "feature/x" name and escapes spaces and non-ASCII.
-            String url = api + "/repos/" + owner + "/" + repo
-                    + "/branches/" + Path.urlEncodePath(branch);
-            Hashtable h = new Hashtable();
-            h.put("Authorization", "token " + token);
-            h.put("Accept", "application/vnd.github+json");
-            HttpResp r = Http.request("GET", url, h, null);
-            if (r.code >= 200 && r.code < 300) {
-                return null;
-            }
-            if (r.code == 401) {
-                return "bad token (HTTP 401)";
-            }
-            if (r.code == 403) {
-                return "access denied or rate limited (HTTP 403)";
-            }
-            if (r.code == 404) {
-                // GitHub also answers 404 for a private repo the token
-                // cannot see, so the wording stays deliberately vague.
-                return "repo or branch not found (HTTP 404)";
-            }
-            // Anything else: surface GitHub's own "message" field if the
-            // body parses, since the status code alone rarely explains it.
-            String msg = null;
+        // A branch read is the cheapest request that exercises all four
+        // things at once: reachability, token validity, repo visibility
+        // and the branch name. Only the branch is encoded (owner and repo
+        // cannot contain anything that needs it); urlEncodePath keeps the
+        // '/' of a "feature/x" name and escapes spaces and non-ASCII.
+        // A path, not a URL, because each leg prefixes its own base.
+        String path = "/repos/" + owner + "/" + repo
+                + "/branches/" + Path.urlEncodePath(branch);
+        Hashtable h = new Hashtable();
+        h.put("Authorization", "token " + token);
+        h.put("Accept", "application/vnd.github+json");
+        String directErr = null;
+        if (direct) {
             try {
-                Hashtable o = Json.obj(Json.parse(r.bodyText()));
-                msg = Json.str(o, "message");
+                HttpResp r = Http.requestDirect("GET", DIRECT_BASE + path,
+                        h, null);
+                // An answer is an answer: a 401 here is the same 401 the
+                // bridge would hand back, and a real request would not retry
+                // it either - Fallback falls back on a throw, not on a status
+                // code - so whatever this says is the verdict.
+                String e = verdict(r);
+                return (e == null)
+                        ? "Success! Connected directly to api.github.com"
+                                + " (bridge not used)."
+                        : e;
             } catch (Throwable t) {
-                // body not json; fall through
+                // As wide as Fallback's catch and for its reasons: the app's
+                // own TLS stack can throw unchecked (a malformed certificate
+                // as an AIOOBE, a big handshake as OutOfMemoryError on a ~2MB
+                // heap), and none of that may skip the bridge attempt below
+                // or take the settings screen down with it. Unlike Fallback
+                // the reason is kept, because telling the user why direct
+                // mode is failing is the entire point of testing it.
+                directErr = reason(t);
             }
-            return (msg == null || msg.length() == 0)
-                    ? "HTTP " + r.code
-                    : "HTTP " + r.code + " " + msg;
-        } catch (Throwable t) {
-            return "connection failed: " + t.toString();
         }
+        String bridgeErr;
+        try {
+            bridgeErr = verdict(Http.request("GET", api + path, h, null));
+            if (bridgeErr == null) {
+                return (directErr == null)
+                        ? "Success! GitHub connection works."
+                        : "Success, but over the bridge. Direct GitHub"
+                                + " failed: " + directErr + ". Turn Direct"
+                                + " GitHub off to stop every request trying"
+                                + " it first.";
+            }
+        } catch (Throwable t) {
+            bridgeErr = "connection failed: " + t.toString();
+        }
+        // Both legs are out. The bridge error leads: it is the transport the
+        // app falls back to, so it is the one the user can act on.
+        return (directErr == null) ? bridgeErr
+                : bridgeErr + " (direct also failed: " + directErr + ")";
+    }
+
+    /**
+     * Maps one probe response to an error line, or null when it succeeded.
+     * Shared by both legs so neither transport can drift into reporting a
+     * 404 differently from the other.
+     */
+    private static String verdict(HttpResp r) {
+        if (r.code >= 200 && r.code < 300) {
+            return null;
+        }
+        if (r.code == 401) {
+            return "bad token (HTTP 401)";
+        }
+        if (r.code == 403) {
+            return "access denied or rate limited (HTTP 403)";
+        }
+        if (r.code == 404) {
+            // GitHub also answers 404 for a private repo the token
+            // cannot see, so the wording stays deliberately vague.
+            return "repo or branch not found (HTTP 404)";
+        }
+        // Anything else: surface GitHub's own "message" field if the
+        // body parses, since the status code alone rarely explains it.
+        String msg = null;
+        try {
+            Hashtable o = Json.obj(Json.parse(r.bodyText()));
+            msg = Json.str(o, "message");
+        } catch (Throwable t) {
+            // body not json; fall through
+        }
+        return (msg == null || msg.length() == 0)
+                ? "HTTP " + r.code
+                : "HTTP " + r.code + " " + msg;
+    }
+
+    /**
+     * One short line for a failed direct attempt. The bare class name when
+     * there is no message (an OutOfMemoryError carries none), the class name
+     * plus the message otherwise - an "ArrayIndexOutOfBoundsException: 12"
+     * from a malformed certificate says nothing as just "12". Clipped,
+     * because the dialog silently drops lines that overflow the box.
+     */
+    private static String reason(Throwable t) {
+        if (t == null) {
+            return "unknown";
+        }
+        String n = t.getClass().getName();
+        int dot = n.lastIndexOf('.');
+        if (dot >= 0 && dot + 1 < n.length()) {
+            n = n.substring(dot + 1);
+        }
+        String m = t.getMessage();
+        StringBuffer b = new StringBuffer(n);
+        if (m != null && m.trim().length() > 0) {
+            b.append(": ").append(m.trim());
+        }
+        String s = b.toString();
+        return (s.length() > 60) ? s.substring(0, 60) + "..." : s;
     }
 }
