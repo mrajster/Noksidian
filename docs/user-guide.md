@@ -177,9 +177,14 @@ The full **Menu**:
 | **Open** | Open the selected folder / note / image (same as D-pad center) |
 | **New note** | Ask for a name, create `<name>.md` in this folder, open the editor |
 | **New folder** | Ask for a name, create the folder here |
+| **TODO** | Open your to-do list at `TODO/Today.md`, creating it if needed ([details](#notes-and-folders)) |
 | **Today** | Open today's daily note, creating it if needed ([details](#notes-and-folders)) |
 | **Rename** | Rename the selected file or folder (same folder — this is not a move) |
 | **Delete** | Delete the selected item, after a Yes/No confirmation |
+| **Move** | Move the selected item to a folder you type ([details](#moving-and-copying)) |
+| **Cut** | Mark the selection to be moved by the next **Paste** |
+| **Copy** | Mark the selection to be copied by the next **Paste** |
+| **Paste** | Drop the cut/copied item into the folder you are looking at |
 | **Search** | Filename + full-text search across the vault ([details](#search)) |
 | **Sync now** | Ask the sync engine for an immediate pass ([details](#sync)) |
 | **Settings** | Open [Settings](#settings-field-by-field) |
@@ -204,6 +209,12 @@ library to today's page, just like Obsidian's daily note. The folder is `Daily` 
 default and configurable via **Settings → Daily notes folder**, so it can match whatever
 your desktop Obsidian daily-notes plugin uses.
 
+**The to-do list.** *Menu → TODO* opens `TODO/Today.md`, creating the folder and the note
+(a `# Today` heading and one empty `- [ ]` box) the first time you ask for it. Unlike
+**Today** this is *one* file, not one per day: it is the running list you keep coming back
+to, at the same path on every device the vault syncs to. In the editor, pressing Enter at
+the end of a `- [ ]` line starts the next item for you.
+
 **Renaming.** *Menu → Rename* asks for the new name of the selected file or folder. Two
 things to know:
 
@@ -218,6 +229,31 @@ delete their contents first.
 Deletion in the other direction is gentler: when a file was deleted *on GitHub*, sync does
 not hard-delete your local copy — it moves it to `.noksidian/trash/` inside the vault, where
 you can fish it out with any file manager.
+
+## Moving and copying
+
+Two ways to move something, both of which work on a whole folder as well as on a single
+note.
+
+**Cut / Copy / Paste.** *Menu → Cut* (or *Copy*) marks the selected row; nothing happens on
+disk yet. Walk to the folder you want it in and choose *Menu → Paste*. A **Cut** moves the
+item and empties the clipboard; a **Copy** leaves the clipboard loaded, so you can paste the
+same note into several folders in a row. There is one clipboard for the whole app and it is
+forgotten when you exit.
+
+Pasting a **Copy** into the folder it came from is how you duplicate a note: it lands beside
+the original as `Welcome copy.md`, then `Welcome copy 2.md`, and so on. Pasting a **Cut**
+onto a name that is already taken is refused instead — nothing is ever overwritten.
+
+**Move.** *Menu → Move* asks for a destination folder instead, so you do not have to walk
+there. Type a vault-relative path (`Notes`, or `Notes/2026`); `/` on its own means the vault
+root. If that folder does not exist yet you are asked *"Create folder X?"* first, which is
+your chance to catch a typo before it becomes a new folder.
+
+Both are copy-then-delete underneath — the phone's file API has no move — so a very large
+folder takes a moment, and if it fails half way the original is still there. The sync pass
+that follows sees the result as a delete on one path and an add on the other; as with
+Rename, wikilinks pointing at the old location are **not** rewritten.
 
 ## Reading notes
 

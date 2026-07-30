@@ -1,5 +1,6 @@
 package nok.ui;
 
+import java.io.IOException;
 import java.util.Calendar;
 import java.util.Timer;
 import java.util.TimerTask;
@@ -22,8 +23,9 @@ import nok.sys.Config;
  * <p>Right-soft "Open" (or FIRE) opens the selection: a folder navigates in, a
  * markdown note opens the viewer, an image opens the image view. Left-soft
  * "Menu" opens a {@link UiMenu} of vault commands. A sync/status line is drawn
- * under the title. File mutations (new note, folder, rename, delete, today)
- * run on a background thread so the paint path never blocks.</p>
+ * under the title. File mutations (new note, folder, rename, delete, move,
+ * paste, today, todo) run on a background thread so the paint path never
+ * blocks.</p>
  *
  * <p>Threading model: paint runs on the LCDUI event thread; everything that
  * touches JSR-75 (listing, create, rename, delete) runs on a plain worker
@@ -48,9 +50,19 @@ public final class Library extends UiScreen
     // in menuSelect is by string, not by index, so this array is the single
     // place the wording lives.
     private static final String[] MENU = {
-        "New note", "New folder", "Rename", "Delete", "Search",
-        "Today", "Sync now", "Settings", "About", "Exit"
+        "New note", "New folder", "Rename", "Delete",
+        "Move", "Cut", "Copy", "Paste", "Search",
+        "TODO", "Today", "Sync now", "Settings", "About", "Exit"
     };
+
+    /**
+     * Folder the TODO command owns, and the single note inside it. Fixed rather
+     * than configurable (unlike daily.folder) because there is one running
+     * to-do list, not one per day: the name is what makes the command mean the
+     * same thing on every device and after every sync.
+     */
+    private static final String TODO_DIR = "TODO";
+    private static final String TODO_FILE = "Today.md";
 
     // Prompt modes. All four commands reuse one UiInput screen, so the mode is
     // what tells handleName which action the returned text belongs to. These
@@ -59,6 +71,20 @@ public final class Library extends UiScreen
     private static final int P_NEW_FOLDER = 1;
     private static final int P_RENAME = 2;
     private static final int P_SEARCH = 3;
+    private static final int P_MOVE = 4;
+
+    /**
+     * Clipboard for Cut/Copy: the vault-relative source, or null when empty.
+     *
+     * <p>Static, because every folder is a NEW Library instance - showLibrary
+     * builds one per navigation - so an instance field would be dropped the
+     * moment the user walked to the folder they meant to paste into. One
+     * clipboard for the app is also what the user expects; there is only one
+     * pair of scissors.</p>
+     */
+    private static String clipRel;
+    /** True when clipRel was Cut (paste moves it), false when it was Copied. */
+    private static boolean clipCut;
 
     /** Vault-relative directory this instance lists; "" is the vault root. */
     private final String dirRel;
@@ -109,6 +135,8 @@ public final class Library extends UiScreen
 
     /** Target of a pending rename prompt. */
     private String renameRel;
+    /** Target of a pending move prompt; see startMove. */
+    private String moveRel;
     /**
      * Whether renameRel was a markdown file, remembered because the prompt
      * shows a bare name: an extensionless reply then gets ".md" re-appended so
@@ -764,8 +792,18 @@ public final class Library extends UiScreen
             startRename();
         } else if ("Delete".equals(item)) {
             confirmDelete();
+        } else if ("Move".equals(item)) {
+            startMove();
+        } else if ("Cut".equals(item)) {
+            clipTake(true);
+        } else if ("Copy".equals(item)) {
+            clipTake(false);
+        } else if ("Paste".equals(item)) {
+            paste();
         } else if ("Search".equals(item)) {
             prompt("Search", "", P_SEARCH);
+        } else if ("TODO".equals(item)) {
+            openTodo();
         } else if ("Today".equals(item)) {
             openToday();
         } else if ("Sync now".equals(item)) {
@@ -905,21 +943,53 @@ public final class Library extends UiScreen
         if (folder.length() == 0) {
             folder = "Daily";
         }
-        final String rel = Path.join(folder, date + ".md");
+        String rel = Path.join(folder, date + ".md");
         setStatus("Opening " + date + ".md ...");
         // Make sure the ticker set above is actually on screen while the worker
         // runs. Redundant on the menu path (UiMenu shows the back screen before
         // dispatching), but openToday must not depend on who invoked it.
         m.show(this);
+        openOrCreate(rel, "# " + date + "\n", "Today");
+    }
+
+    /**
+     * Opens the running to-do list, TODO/Today.md, creating the folder and the
+     * note (heading plus one empty task box) on first use.
+     *
+     * <p>Deliberately NOT a daily note: Today rolls over at midnight and leaves
+     * yesterday's file behind, whereas this is the one list the user keeps
+     * coming back to, so it is a single fixed path that every device and every
+     * sync agrees on.</p>
+     */
+    private void openTodo() {
+        if (m.files == null) {
+            return;
+        }
+        String rel = Path.join(TODO_DIR, TODO_FILE);
+        setStatus("Opening " + TODO_FILE + " ...");
+        m.show(this);
+        // An empty task box rather than a bare heading: MdList continues a
+        // "- [ ] " line on Enter, so the first keystroke in the editor already
+        // starts item two instead of prose.
+        openOrCreate(rel, "# Today\n\n- [ ] \n", "TODO");
+    }
+
+    /**
+     * Opens rel on a worker thread, creating it with seed first when missing.
+     *
+     * <p>Create-if-missing, never overwrite: invoking the same command twice
+     * must reopen the note, not wipe it. writeText goes through the codec seam
+     * (so a new note in an encrypted vault lands encrypted at once) and
+     * Files.write creates the parent folder on the way, so no mkdirs is needed
+     * here. title only labels the error dialog.</p>
+     */
+    private void openOrCreate(final String rel, final String seed,
+            final String title) {
         new Thread(new Runnable() {
             public void run() {
                 try {
-                    // Create-if-missing, never overwrite: pressing Today twice
-                    // in a day must reopen the note, not wipe it. writeText
-                    // goes through the codec seam and Files.write creates the
-                    // daily folder on the way, so no mkdirs is needed here.
                     if (!m.files.exists(rel)) {
-                        m.writeText(rel, "# " + date + "\n");
+                        m.writeText(rel, seed);
                         m.noteWritten(rel);
                     }
                     setStatus(null);
@@ -927,7 +997,7 @@ public final class Library extends UiScreen
                 } catch (Throwable e) {
                     setStatus(null);
                     m.show(Library.this);
-                    UiDialog.info(m, Library.this, "Today",
+                    UiDialog.info(m, Library.this, title,
                             rel + ": " + e.toString());
                 }
             }
@@ -937,6 +1007,292 @@ public final class Library extends UiScreen
     /** Zero-pads to two digits; CLDC has no String.format to do it for us. */
     private static String pad2(int v) {
         return (v < 10) ? "0" + v : Integer.toString(v);
+    }
+
+    // ------------------------------------------------------------------
+    // Move / Cut / Copy / Paste
+    //
+    // JSR-75 has no move and no cross-directory rename: FileConnection.rename
+    // takes a bare name and can only rewrite the last path segment. Every move
+    // here is therefore copy-then-delete, which is also why a move can fail
+    // half way and why the source is only deleted once the copy has returned.
+    // ------------------------------------------------------------------
+
+    /**
+     * Puts the selection on the clipboard. Nothing on disk is touched, not even
+     * for a Cut: the source is only moved when a Paste names a destination, so
+     * an abandoned cut leaves the vault exactly as it was and the row stays
+     * where it is until the paste completes.
+     */
+    private void clipTake(boolean cut) {
+        String s = selectedLabel();
+        if (s == null || s.equals("..")) {
+            return;
+        }
+        clipRel = entryRel(s);
+        clipCut = cut;
+        setStatus((cut ? "Cut " : "Copied ") + Path.name(clipRel));
+    }
+
+    /**
+     * Applies the clipboard to the folder on screen. A Cut moves and empties
+     * the clipboard; a Copy leaves it loaded so the same note can be pasted
+     * into several folders.
+     *
+     * <p>Collisions are handled differently on purpose. A Copy onto an existing
+     * name lands beside it as "Note copy.md", which is what makes Copy+Paste in
+     * one folder a duplicate command; a Move onto an existing name is refused,
+     * because silently renaming the thing being moved would hide the clash
+     * rather than report it. Neither ever overwrites.</p>
+     */
+    private void paste() {
+        if (m.files == null) {
+            return;
+        }
+        final String src = clipRel;
+        if (src == null) {
+            setStatus("Clipboard empty");
+            return;
+        }
+        // The source can be gone by now: it was cut before a delete, or the
+        // sync pass removed it. Drop the stale clipboard rather than fail deep
+        // inside the copy walk.
+        if (!m.files.exists(src)) {
+            clipRel = null;
+            UiDialog.info(m, this, "Paste", src + ": no longer there");
+            return;
+        }
+        // Pasting a folder into itself or into any folder below it would make
+        // the recursive copy walk into what it is writing and never terminate.
+        if (isInside(dirRel, src)) {
+            UiDialog.info(m, this, "Paste",
+                    "Cannot paste " + Path.name(src) + " into itself");
+            return;
+        }
+        String dst = Path.join(dirRel, Path.name(src));
+        if (clipCut) {
+            if (dst.equals(src)) {
+                clipRel = null; // already in this folder: nothing to move
+                setStatus(null);
+                return;
+            }
+            if (m.files.exists(dst)) {
+                UiDialog.info(m, this, "Paste", "Already exists: " + dst);
+                return;
+            }
+        } else {
+            dst = freeRel(dst);
+            if (dst == null) {
+                UiDialog.info(m, this, "Paste",
+                        "Too many copies of " + Path.name(src));
+                return;
+            }
+        }
+        transfer(src, dst, clipCut, "Paste");
+    }
+
+    /**
+     * Captures the move target and asks for a destination folder, pre-filled
+     * with the current one so the user edits a path instead of typing one.
+     *
+     * <p>The reply is a vault-relative folder; "/" means the vault root,
+     * because the shared prompt reads an empty reply as a cancel and the root
+     * therefore needs a character the user can actually type. A folder that
+     * does not exist yet is created, the same way "New folder" accepts a nested
+     * path in one go.</p>
+     */
+    private void startMove() {
+        String s = selectedLabel();
+        if (s == null || s.equals("..")) {
+            return;
+        }
+        moveRel = entryRel(s);
+        prompt("Move", atRoot ? "/" : dirRel, P_MOVE);
+    }
+
+    /** Applies a move to the target captured by startMove. */
+    private void doMove(String folder) {
+        final String src = moveRel;
+        moveRel = null;
+        if (src == null || m.files == null) {
+            m.show(this);
+            return;
+        }
+        // normalize turns the "/" root marker into "" and tidies any typed
+        // separators; validName then rejects "..", drive colons and the rest,
+        // so a typed destination cannot escape the vault.
+        String dir = Path.normalize(folder);
+        if (dir.length() > 0 && !validName(dir)) {
+            UiDialog.info(m, this, "Move", "Invalid folder: " + folder);
+            return;
+        }
+        String dst = Path.join(dir, Path.name(src));
+        if (dst.equals(src)) {
+            m.show(this); // already there
+            return;
+        }
+        if (isInside(dir, src)) {
+            UiDialog.info(m, this, "Move",
+                    "Cannot move " + Path.name(src) + " into itself");
+            return;
+        }
+        if (m.files.exists(dst)) {
+            UiDialog.info(m, this, "Move", "Already exists: " + dst);
+            return;
+        }
+        // A destination folder that does not exist yet IS created - the copy
+        // walk builds it on the way - but only after asking. The path was typed
+        // on a phone keypad, and a slip like "rojects" would otherwise silently
+        // spawn a folder beside the intended one and hide the note inside it.
+        if (dir.length() > 0 && !m.files.isDir(dir)) {
+            new UiDialog(m, this, "Move", "Create folder " + dir + "?",
+                    UiDialog.YES_NO, new MoveOwner(src, dst)).show();
+            return;
+        }
+        transfer(src, dst, true, "Move");
+    }
+
+    /**
+     * Runs one transfer on a worker thread and re-lists when it finishes. When
+     * cut is true the source subtree is deleted after the copy returns, so a
+     * failure mid-copy leaves the original intact and only litters a partial
+     * destination.
+     */
+    private void transfer(final String src, final String dst,
+            final boolean cut, final String title) {
+        setStatus((cut ? "Moving " : "Copying ") + Path.name(src) + "...");
+        m.show(this);
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    copyTree(src, dst);
+                    if (cut) {
+                        deleteTree(src);
+                        // One index event for the whole subtree: renameSubtree
+                        // re-prefixes children, which a per-file remove/add
+                        // pair would only manage at N times the cost.
+                        m.noteRenamed(src, dst);
+                        if (src.equals(clipRel)) {
+                            clipRel = null; // the source no longer exists
+                        }
+                    } else {
+                        indexNew(dst);
+                    }
+                    // A transfer changes the vault exactly like a save does, so
+                    // it feeds the same debounced pass and gets pushed.
+                    if (m.sync != null) {
+                        m.sync.noteSaved(dst);
+                    }
+                    setStatus(null);
+                    refresh();
+                    m.show(Library.this);
+                } catch (Throwable e) {
+                    setStatus(null);
+                    m.show(Library.this);
+                    UiDialog.info(m, Library.this, title,
+                            dst + ": " + e.toString());
+                }
+            }
+        }).start();
+    }
+
+    /**
+     * Recursive copy. Directories are recreated and walked; files go through
+     * Files.copy, which streams raw bytes - no decrypt/re-encrypt, so this also
+     * works while an encrypted vault is locked.
+     */
+    private void copyTree(String src, String dst) throws IOException {
+        if (!m.files.isDir(src)) {
+            m.files.copy(src, dst);
+            return;
+        }
+        m.files.mkdirs(dst);
+        Vector kids = m.files.list(src);
+        for (int i = 0; i < kids.size(); i++) {
+            String kid = bare((String) kids.elementAt(i));
+            if (kid.length() > 0) {
+                copyTree(Path.join(src, kid), Path.join(dst, kid));
+            }
+        }
+    }
+
+    /**
+     * Recursive delete, children first: Files.delete (and JSR-75 under it) only
+     * removes a file or an EMPTY directory.
+     */
+    private void deleteTree(String rel) throws IOException {
+        if (m.files.isDir(rel)) {
+            Vector kids = m.files.list(rel);
+            for (int i = 0; i < kids.size(); i++) {
+                String kid = bare((String) kids.elementAt(i));
+                if (kid.length() > 0) {
+                    deleteTree(Path.join(rel, kid));
+                }
+            }
+        }
+        m.files.delete(rel);
+    }
+
+    /**
+     * Registers freshly copied content with the note index: one file, or every
+     * file under a copied folder. A folder walk costs one index-cache rewrite
+     * per file, which is the price of keeping search correct without a full
+     * rescan; pasted folders are small in practice.
+     */
+    private void indexNew(String rel) {
+        if (!m.files.isDir(rel)) {
+            m.noteWritten(rel);
+            return;
+        }
+        Vector out = new Vector();
+        m.files.scanAll(rel, out);
+        for (int i = 0; i < out.size(); i++) {
+            m.noteWritten((String) out.elementAt(i));
+        }
+        m.invalidateDirCache(); // an empty copied folder fires no noteWritten
+    }
+
+    /** A listing entry without the trailing '/' that marks a directory. */
+    private static String bare(String entry) {
+        if (entry != null && entry.endsWith("/")) {
+            return entry.substring(0, entry.length() - 1);
+        }
+        return (entry == null) ? "" : entry;
+    }
+
+    /** True when path is dir itself or anything beneath it. */
+    private static boolean isInside(String path, String dir) {
+        if (dir.length() == 0) {
+            return false; // everything is under the root; that is not a cycle
+        }
+        return path.equals(dir) || path.startsWith(dir + "/");
+    }
+
+    /**
+     * First free name at rel: "Note.md", then "Note copy.md", "Note copy 2.md".
+     * The suffix goes before the extension so a copied note stays markdown, and
+     * a leading dot is left alone (same rule as Path.baseName). Returns null
+     * rather than looping when the folder already holds 99 copies.
+     */
+    private String freeRel(String rel) {
+        if (!m.files.exists(rel)) {
+            return rel;
+        }
+        String dir = Path.parent(rel);
+        String n = Path.name(rel);
+        int dot = n.lastIndexOf('.');
+        // Split by hand rather than via Path.ext, which lowercases: a copy of
+        // "Photo.PNG" must keep the extension the file system actually has.
+        String base = (dot <= 0) ? n : n.substring(0, dot);
+        String tail = (dot <= 0) ? "" : n.substring(dot);
+        for (int i = 1; i < 100; i++) {
+            String suffix = (i == 1) ? " copy" : (" copy " + i);
+            String cand = Path.join(dir, base + suffix + tail);
+            if (!m.files.exists(cand)) {
+                return cand;
+            }
+        }
+        return null;
     }
 
     // ------------------------------------------------------------------
@@ -950,8 +1306,11 @@ public final class Library extends UiScreen
      */
     private void prompt(String title, String initial, int mode) {
         // Contract: UiInput shows a prompt line above the field. Search asks
-        // "Find:"; the name-entry prompts (new note/folder, rename) ask "Name:".
-        String label = (mode == P_SEARCH) ? "Find:" : "Name:";
+        // "Find:"; Move asks "Folder:" because its reply is a destination path,
+        // not a name; the name-entry prompts (new note/folder, rename) ask
+        // "Name:".
+        String label = (mode == P_SEARCH) ? "Find:"
+                : (mode == P_MOVE) ? "Folder:" : "Name:";
         m.show(new UiInput(m, title, label, initial, false,
                 new PromptOwner(mode)));
     }
@@ -966,6 +1325,8 @@ public final class Library extends UiScreen
             newFolder(name);
         } else if (mode == P_RENAME) {
             doRename(name);
+        } else if (mode == P_MOVE) {
+            doMove(name);
         }
     }
 
@@ -1183,6 +1544,30 @@ public final class Library extends UiScreen
 
         public void inputCancel() {
             m.show(Library.this);
+        }
+    }
+
+    /**
+     * Confirmation handler for a Move whose destination folder does not exist
+     * yet. Both answers navigate: a UiDialog that HAS an owner does not restore
+     * the screen behind it, so a "No" branch that only returned would leave the
+     * dialog on screen looking dead.
+     */
+    private final class MoveOwner implements UiDialogOwner {
+        private final String src;
+        private final String dst;
+
+        MoveOwner(String src, String dst) {
+            this.src = src;
+            this.dst = dst;
+        }
+
+        public void dialogResult(boolean positive) {
+            if (!positive) {
+                m.show(Library.this);
+                return;
+            }
+            transfer(src, dst, true, "Move"); // shows the Library itself
         }
     }
 

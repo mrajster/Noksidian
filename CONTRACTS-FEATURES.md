@@ -98,6 +98,10 @@ public final class CryptoSetup {
 
 - Library gains command "Today": opens `<daily.folder>/YYYY-MM-DD.md` (zero-padded, from
   Calendar), creating it (with `# YYYY-MM-DD` heading line) if missing, then m.openNote.
+- Library gains command "TODO" (listed immediately BEFORE "Today"): opens the fixed path
+  `TODO/Today.md`, creating it (with `# Today` + a blank `- [ ] ` line) if missing, then
+  m.openNote. Fixed, NOT configurable and NOT per-day — one running list, same path on every
+  device. Shares the create-if-missing worker with Today; neither ever overwrites.
 - NoksidianMIDlet.startApp: after initVault (and unlock), if ui.resume=1 and ui.last set and file
   exists -> openNote(ui.last) instead of library.
 
@@ -168,3 +172,34 @@ public final class CryptoSetup {
   resets it.
 - docs/user-guide.md gains: list continuation + symbol picker under "Editing notes", type-ahead
   under "The library", and the updated editor row in the key reference.
+
+## 9. Library file transfer — Move / Cut / Copy / Paste
+
+- New `nok.sys.Files.copy(srcRel, dstRel)`: streaming 4KB byte-for-byte copy (NEVER
+  read()+write() — a photo does not fit the remaining heap), parent dirs auto-created, same
+  raw-then-percent-encoded open fallback as `write` (factored out as `openForWrite`). RAW bytes:
+  a copy inside an encrypted vault moves ciphertext across untouched and needs no key, which is
+  sound because `VaultCrypto.decrypt` takes only the bytes (the IV is in the file; only
+  `encrypt` mixes the path in).
+- Library MENU gains Move, Cut, Copy, Paste after Delete. Cut/Copy only record the selection in
+  a `static` clipboard (path + cut flag) — static because `showLibrary` builds a NEW Library per
+  folder, so an instance field would be lost walking to the paste target — and touch nothing on
+  disk, so an abandoned Cut is a no-op.
+- Paste targets the folder on screen. Cut -> move, then the clipboard is emptied; Copy -> copy,
+  clipboard stays loaded for repeat pastes. Collisions: Copy lands beside as `<base> copy<ext>`
+  then `<base> copy N<ext>` (this is the in-place duplicate command, and the extension keeps its
+  original case, so NOT via `Path.ext` which lowercases); Cut is refused with "Already exists".
+  Nothing is ever overwritten. Pasting a folder into itself or its own subtree is refused.
+- Move asks for a destination folder instead (P_MOVE, UiInput labelled "Folder:", prefilled with
+  the current dir, "/" = vault root since an empty reply means cancel). `Path.normalize` +
+  `validName` reject an escape. A destination folder that does not exist is created, but only
+  after a `UiDialog.YES_NO` "Create folder X?" — the path was typed on a phone keypad.
+- Both are copy-then-delete: JSR-75 `rename` takes a bare name and cannot cross directories.
+  Recursive for folders (copy pre-order via `mkdirs` + `list`; delete POST-order, since only an
+  EMPTY directory can be removed). The source is deleted only after the copy returns, so a
+  mid-copy failure leaves the original intact.
+- Index/sync: a move reports ONE `noteRenamed(src, dst)` (renameSubtree re-prefixes children);
+  a copy reports `noteWritten` per file (`scanAll` for a folder) plus `invalidateDirCache` for
+  the empty-folder case. Both then call `sync.noteSaved(dst)` for the usual debounced pass.
+- `tools/emu/xvfb-tour.sh` gains a `type` line (xdotool type with a per-key delay) so tours can
+  drive UiInput on :99; ':' still cannot be typed there (inject config through RMS instead).

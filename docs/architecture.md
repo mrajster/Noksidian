@@ -401,10 +401,19 @@ factor) so steady-state repaints cost one `drawImage`, not a re-rasterize.
 
 **`Library`** — the vault browser, `extends UiScreen implements UiListOwner, UiMenuOwner`.
 Rows: `..` (unless at root), folders, then files (only `.md`, images and `.txt`, or every
-type when `ui.showall=1`); left-soft **Menu** (New note, New folder, Rename, Delete, Search,
-Today, Sync now, Settings, About, Exit), right-soft **Open** (same as D-pad center/FIRE).
-`setStatus` draws a status band under the title — that's where "±2 pulled, 1 pushed"
-appears. File mutations run on a background thread so painting never blocks.
+type when `ui.showall=1`); left-soft **Menu** (New note, New folder, Rename, Delete, Move,
+Cut, Copy, Paste, Search, TODO, Today, Sync now, Settings, About, Exit), right-soft **Open**
+(same as D-pad center/FIRE). `setStatus` draws a status band under the title — that's where
+"±2 pulled, 1 pushed" appears. File mutations run on a background thread so painting never
+blocks.
+
+Cut/Copy park a vault-relative path in a `static` field — every folder is a *new* `Library`
+instance, so an instance field would be dropped on the walk to the paste target. Move/Paste
+are copy-then-delete (JSR-75 `rename` only rewrites the last path segment, so there is no
+cross-directory move to call), recursive for folders, and the copy streams raw bytes through
+`Files.copy` — no decrypt/re-encrypt, so a copy works even while an encrypted vault is
+locked. A completed move reports one `noteRenamed` for the whole subtree; a copy reports
+`noteWritten` per file.
 
 **`VaultPicker`** — first-run wizard, `extends UiScreen`, browsing `FileSystemRegistry`
 roots, directories only. Left-soft **Menu** (Use this folder → `m.vaultChosen(url)`, New

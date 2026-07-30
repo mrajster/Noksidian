@@ -150,31 +150,7 @@ public final class Files {
         FileConnection fc = null;
         OutputStream out = null;
         try {
-            // Raw name first (Nokia S60 / MicroEmulator want it), then the full
-            // UTF-8 percent-encoded form (spec-strict Symbian) so a new file with
-            // an emoji/accented name is created with its real decoded name on the
-            // device. Throwable, not IOException: a raw-emoji URL throws
-            // IllegalArgumentException on Symbian.
-            Throwable last = null;
-            try {
-                fc = (FileConnection) Connector.open(url(rel), Connector.READ_WRITE);
-            } catch (Throwable t) {
-                last = t;
-            }
-            if (fc == null) {
-                String enc = urlEnc(rel);
-                if (!enc.equals(url(rel))) {
-                    try {
-                        fc = (FileConnection) Connector.open(enc, Connector.READ_WRITE);
-                    } catch (Throwable t) {
-                        last = t;
-                    }
-                }
-            }
-            if (fc == null) {
-                throw new IOException("open " + rel + ": "
-                        + (last == null ? "unopenable" : last.toString()));
-            }
+            fc = openForWrite(rel);
             // create() then truncate(0): JSR-75 has no "open for overwrite"
             // mode, so writing shorter data over a longer existing file would
             // otherwise leave the old tail behind and corrupt the note.
@@ -191,6 +167,88 @@ public final class Files {
             closeQuiet(out);
             closeQuiet(fc);
         }
+    }
+
+    /**
+     * Byte-for-byte file copy that never holds the file in RAM: the bytes are
+     * pumped through a 4KB buffer, because a photo in the vault can easily
+     * exceed what is left of the ~2MB heap that a read()-then-write() pair
+     * would need. Parent directories of dstRel are created on the way.
+     *
+     * Raw bytes on purpose: a copy inside an encrypted vault moves the
+     * ciphertext across untouched, so it needs no key and works on a locked
+     * vault. That is safe because VaultCrypto stores the IV in the file rather
+     * than deriving it from the path at decrypt time - only encryption mixes
+     * the path in, and this path never re-encrypts.
+     */
+    public void copy(String srcRel, String dstRel) throws IOException {
+        int slash = dstRel.lastIndexOf('/');
+        if (slash > 0) {
+            mkdirs(dstRel.substring(0, slash));
+        }
+        FileConnection src = null;
+        FileConnection dst = null;
+        InputStream in = null;
+        OutputStream out = null;
+        try {
+            src = openExisting(srcRel, Connector.READ);
+            in = src.openInputStream();
+            dst = openForWrite(dstRel);
+            if (!dst.exists()) {
+                dst.create();
+            }
+            dst.truncate(0);
+            out = dst.openOutputStream();
+            byte[] buf = new byte[4096];
+            while (true) {
+                // Same short-read guard as readAll: one read() is not a file.
+                int r = in.read(buf, 0, buf.length);
+                if (r < 0) {
+                    break;
+                }
+                if (r > 0) {
+                    out.write(buf, 0, r);
+                }
+            }
+            out.flush();
+        } finally {
+            closeQuiet(out);
+            closeQuiet(in);
+            closeQuiet(dst);
+            closeQuiet(src);
+        }
+    }
+
+    /**
+     * Opens rel for writing, whether or not it exists yet. Raw name first
+     * (Nokia S60 / MicroEmulator want it), then the full UTF-8 percent-encoded
+     * form (spec-strict Symbian) so a new file with an emoji/accented name is
+     * created with its real decoded name on the device. Throwable, not
+     * IOException: a raw-emoji URL throws IllegalArgumentException on Symbian.
+     */
+    private FileConnection openForWrite(String rel) throws IOException {
+        FileConnection fc = null;
+        Throwable last = null;
+        try {
+            fc = (FileConnection) Connector.open(url(rel), Connector.READ_WRITE);
+        } catch (Throwable t) {
+            last = t;
+        }
+        if (fc == null) {
+            String enc = urlEnc(rel);
+            if (!enc.equals(url(rel))) {
+                try {
+                    fc = (FileConnection) Connector.open(enc, Connector.READ_WRITE);
+                } catch (Throwable t) {
+                    last = t;
+                }
+            }
+        }
+        if (fc == null) {
+            throw new IOException("open " + rel + ": "
+                    + (last == null ? "unopenable" : last.toString()));
+        }
+        return fc;
     }
 
     /**

@@ -281,9 +281,15 @@ counter descending, so untouched characters keep the built-in order.
 - `nok.ui.Library`  : now `extends UiScreen implements UiListOwner, UiMenuOwner` (or wraps a UiList).
   Same constructor `Library(NoksidianMIDlet m, String dirRel)`, `refresh()`, `setStatus(String)`.
   Rows: ".."(MARK_UP unless root), folders (MARK_FOLDER), files md/img/txt (or all if ui.showall).
-  Hides `_vault.nkv`. Left-soft "Menu" -> UiMenu {New note, New folder, Rename, Delete, Search,
-  Today, Sync now, Settings, About, Exit}; right-soft "Open" -> open selection. Delete -> UiDialog
-  YES_NO. New note/folder/Rename/Search -> UiInput. Status line shown under the title (ticker area).
+  Hides `_vault.nkv`. Left-soft "Menu" -> UiMenu {New note, New folder, Rename, Delete, Move, Cut,
+  Copy, Paste, Search, TODO, Today, Sync now, Settings, About, Exit}; right-soft "Open" -> open
+  selection. Delete -> UiDialog YES_NO; Move -> UiDialog YES_NO too when the typed destination
+  folder does not exist ("Create folder X?"). New note/folder/Rename/Search/Move -> UiInput, whose
+  prompt label is "Find:" for Search, "Folder:" for Move and "Name:" for the rest. Cut/Copy only
+  set the clipboard (a static field, since each folder is a new Library instance) and never touch
+  the file system; Paste applies it to the folder on screen — a Copy collision appends " copy" /
+  " copy N" before the extension, a Cut collision is refused. Nothing ever overwrites.
+  Status line shown under the title (ticker area).
   Type-ahead: onChar appends to a live search string and jumps the selection to match(), which tries
   prefix, then word-start (after ' ', '-' or '_'), then substring, case-insensitively, over the row
   labels ("..'" skipped, a folder's trailing '/' ignored). A character that matches nothing is

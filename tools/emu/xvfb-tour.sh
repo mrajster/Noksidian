@@ -173,6 +173,18 @@ while IFS= read -r line || [ -n "$line" ]; do
                 # partial repaint; let it finish before the next baseline.
                 sleep 0.2
             done ;;
+        type)
+            # Literal text into a UiInput field. Typed as ONE xdotool call
+            # with a per-key delay rather than the frame-stepped loop `key`
+            # uses: a text field repaints identically for many characters
+            # (the caret blink dominates the hash), so frame-diffing a string
+            # character by character would burn the whole budget per key.
+            # 60ms is enough for the MIDlet's key queue at 320x240.
+            # CAVEAT: xdotool type on :99 is unreliable for ':' (it needs a
+            # modifier the WM-less keymap does not always resolve) - inject
+            # config values through RMS instead of typing them.
+            xdotool type --delay 60 -- "$rest"
+            sleep 0.5 ;;
         # Escape hatch for waits the frame-hash cannot express: animations,
         # or a screen that repaints identically after the key that triggered it.
         sleep) sleep "$rest" ;;
